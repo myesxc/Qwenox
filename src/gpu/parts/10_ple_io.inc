@@ -936,9 +936,10 @@ __global__ void k_index_pool(const float* proj, const float* norm, float* keys,
                               const float2* cs_tab = nullptr,
                               const int* __restrict__ ptab = nullptr,
                               const int* __restrict__ d_vb = nullptr,
-                              uint16_t* keys16 = nullptr) {
+                              uint16_t* keys16 = nullptr, int P = 0) {
   if (d_vb) base = *d_vb;  // P3-A: device-mirrored base (graph-replayable)
   int b = blockIdx.x + (base / 4), d = threadIdx.x;  // absolute block id
+  if (P > 0 && b >= (base + P) / 4) return;  // WP5-1 fixed <<<3,128>>> guard
   float v = 0.f;
   for (int j = 0; j < 4; j++) {
     int lt = b * 4 + j - base;  // batch-local row; < 0 -> history
@@ -1145,6 +1146,24 @@ static inline int index_score_ctas_cap() {
     const char* e = getenv("QWENOX_INDEX_SCORE_CTAS");
     int v = (e && *e) ? atoi(e) : 2048;
     return v > 0 ? v : 2048;
+  }();
+  return cap;
+}
+// WP5-1 batch-indexer fast-path gates. index_batch_fast_on() is the master
+// switch (default on; QWENOX_INDEX_BATCH_FAST=0 or QWENOX_INDEX_OLDSEL turns
+// the zero-gather v9 path off), index_v9_ctas_cap() bounds the zero-gather
+// scorer grid (QWENOX_INDEX_V9_CTAS, default 1024).
+static inline bool index_batch_fast_on() {
+  static const bool on = getenv("QWENOX_INDEX_OLDSEL") == nullptr &&
+                         !(getenv("QWENOX_INDEX_BATCH_FAST") &&
+                           getenv("QWENOX_INDEX_BATCH_FAST")[0] == '0');
+  return on;
+}
+static inline int index_v9_ctas_cap() {
+  static const int cap = [] {
+    const char* e = getenv("QWENOX_INDEX_V9_CTAS");
+    int v = (e && *e) ? atoi(e) : 1024;
+    return v > 0 ? v : 1024;
   }();
   return cap;
 }

@@ -6553,12 +6553,20 @@ struct GpuModel {
         }
         fprintf(stderr, "[vb%d] P=%d base=%d vbase=%d\n", l, P, base, vbv);
       }
-      if (nb > b0)
+      // WP5-1: graph-captured P = 1..9 batches use a fixed <<<3, 128>>> pool
+      // grid (P-guarded, capture-safe); the eager path keeps its exact grid.
+      if (vb != nullptr && P >= 1 && P <= 9 && index_batch_fast_on())
+        k_index_pool<<<3, 128, 0, g_str>>>(iproj, d_inorm + qi * 256 + 128,
+                                           keys, g_cfg.norm_eps,
+                                           g_cfg.rope_theta, base,
+                                           iraw + qi * 512, ropecs, ptabc,
+                                           vb, keys16, P);
+      else if (nb > b0)
         k_index_pool<<<nb - b0, 128, 0, g_str>>>(iproj, d_inorm + qi * 256 + 128,
                                                  keys, g_cfg.norm_eps,
                                                  g_cfg.rope_theta, base,
                                                  iraw + qi * 512, ropecs, ptabc,
-                                                 vb, keys16);
+                                                 vb, keys16, P);
       k_index_ring<<<min(P, 4), 128, 0, g_str>>>(iproj, iraw + qi * 512, P, base,
                                                  vb);
       if (cutr)  // in-pass cut: raw ring after the first r rows
@@ -6568,6 +6576,28 @@ struct GpuModel {
         k_iproj_snap<<<P, 128, 0, g_str>>>(
             iproj, d_iproj_snap + ((size_t)qi * kVSnapRows + vrow0) * 128,
             P);
+      // WP5-1 zero-gather fast path: for P = 1..9 skip k_ik_gather /
+      // k_ik_gather16 entirely and fuse scoring + select into
+      // k_index_scores_v9 + k_index_select_pos_comb<<<P>>>. The v9 scorer is
+      // bit-identical to pool + gather + t64, reads the pooled keys straight
+      // through the page map, and (with d_vb) uses grids that only depend on
+      // the constant index_blocks / index_v9_ctas_cap(), so the whole indexer
+      // stays hipGraph-capture-safe.
+      const bool v9_fast = P >= 1 && P <= 9 && index_batch_fast_on() &&
+                           index_score64 && index_sel2p &&
+                           (verify || vb != nullptr) &&
+                           !getenv("QWENOX_VGDUMP");
+      if (v9_fast) {
+        const int max_tiles =
+            vb ? ((index_blocks + 31) / 32) : ((nb + 31) / 32);
+        const int ctas = std::min(std::max(1, max_tiles), index_v9_ctas_cap());
+        k_index_scores_v9<<<ctas, 256, 0, g_str>>>(
+            iq, keys, d_iscores, index_blocks, P, base, ptabc, vb);
+        k_index_select_pos_comb<<<P, 256, 0, g_str>>>(
+            d_iscores, index_blocks, iselb, base, ISEL_CAP, vb);
+        KP_SUB_END();
+        return;
+      }
       // Paged: the score sgemm / tiled kernel read keys [0, nb) contiguously;
       // gather them into d_ikg first (same values, same sgemm shape -> the
       // scores and selections stay bit-identical to the unpaged layout).
@@ -11019,6 +11049,9 @@ struct GpuModel {
         cut_mtp_hit = true;
       }
       k_index_ring<<<min(P, 4), 128, 0, g_str>>>(d_iproj, d_miraw, P, base);
+      // WP5-1 boundary: mtp_qsa_b is host-driven (always d_vb == nullptr, no
+      // graph capture) and its P <= 9 batches keep the existing fused tiled
+      // path; the zero-gather v9 fast path is wired into qsa_idx_b only.
       // paged: gather the keys contiguous for the scores (as trunk qsa_b)
       const float* skeys = d_mik;
       const uint16_t* skeys16 = mikh;

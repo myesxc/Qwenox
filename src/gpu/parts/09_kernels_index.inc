@@ -952,7 +952,97 @@ k_index_select_2p(const ST* __restrict__ scores, int stride,
 }
 
 // ---------------------------------------------------------------------------
-// k_index_select_pos_comb: single-query combined-score selector for the decode
+// WP5-1 (2026-11-26): k_index_scores_v9 — zero-gather device-side multi-query
+// (P = 1..9) pooled-indexer scorer. It is bit-identical to the production
+// k_index_pool + k_ik_gather + k_index_scores_t64 chain: each (query t,
+// pooled block b) runs the same single per-head FMA chain over
+// d = (tile & 1) * 64 .. mod 128, the same ordered ReLU sum and the same
+// 1/sqrt(128) scale, while reading the pooled keys straight from the (possibly
+// paged) physical layout through the exact ik_blk page map
+// (ptab[b >> 6] << 6) | (b & 63), so the contiguous d_ikg gather copy is
+// skipped entirely. d_vb (the P3-A device-mirrored base, graph-replayable)
+// overrides `base` when present; the grid-stride 32-key tile loop keeps the
+// launch grid independent of base/context (hipGraph-capture-safe).
+//   q              [P][4][128]     (float4-loadable per 128-wide row)
+//   keys           pooled physical [blocks][128] (paged iff ptab != null)
+//   out            [P][score_stride] rows; only b < nb and
+//                  b < (base_eff + t + 1) / 4 is ever written.
+// When nb <= g_index_budget_d the downstream k_index_select_pos_comb
+// early-fill handles every row (0..n-1, -1) without reading `out`, so this
+// kernel returns without touching `out` at all.
+__global__ void __launch_bounds__(256)
+k_index_scores_v9(const float* __restrict__ q,
+                  const float* __restrict__ keys,
+                  float* __restrict__ out, int score_stride,
+                  int P, int base,
+                  const int* __restrict__ ptab = nullptr,
+                  const int* __restrict__ d_vb = nullptr) {
+  if (P < 1 || P > 9) return;
+  const int base_eff = d_vb ? *d_vb : base;
+  const int nb = (base_eff + P) / 4;
+  if (nb <= g_index_budget_d) return;
+  const int ntiles = (nb + 31) / 32;
+  if ((int)blockIdx.x >= ntiles) return;  // idle capture CTAs exit immediately
+  __shared__ __align__(16) float qs[36][132];
+  __shared__ __align__(16) float ks[32][132];
+  const int tid = threadIdx.x;
+  // Query vectors once: [P][4][128] = 32 float4 per 128-wide row.
+  const float4* qv = reinterpret_cast<const float4*>(q);
+  for (int j = tid; j < P * 4 * 32; j += 256) {
+    const int r = j >> 5, c = j & 31;  // row = query * 4 + head
+    const float4 v = qv[j];
+    qs[r][c * 4 + 0] = v.x;
+    qs[r][c * 4 + 1] = v.y;
+    qs[r][c * 4 + 2] = v.z;
+    qs[r][c * 4 + 3] = v.w;
+  }
+  __syncthreads();
+  for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
+    // 32-key tile -> 32 * 128 floats via coalesced float4, zero past nb.
+    for (int j = tid; j < 32 * 32; j += 256) {
+      const int k_idx = j >> 5, c = j & 31;
+      const int b = tile * 32 + k_idx;
+      float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (b < nb) {
+        const int pb = ptab ? (ptab[b >> 6] << 6) | (b & 63) : b;  // ik_blk
+        v = *reinterpret_cast<const float4*>(keys + (size_t)pb * 128 + c * 4);
+      }
+      ks[k_idx][c * 4 + 0] = v.x;
+      ks[k_idx][c * 4 + 1] = v.y;
+      ks[k_idx][c * 4 + 2] = v.z;
+      ks[k_idx][c * 4 + 3] = v.w;
+    }
+    __syncthreads();
+    const int start = (tile & 1) * 64;  // same rocBLAS K-loop start as t64
+    const int lane = tid & 31, w = tid >> 5;
+    const int b = tile * 32 + lane;
+    // warp w handles query t (P == 9: warp 0 also runs t = 8).
+    for (int t = w; t < P; t += 8) {
+      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll 8
+      for (int step = 0; step < 128; ++step) {
+        const int d = (start + step) & 127;
+        const float kd = ks[lane][d];
+        a0 = fmaf(qs[t * 4 + 0][d], kd, a0);
+        a1 = fmaf(qs[t * 4 + 1][d], kd, a1);
+        a2 = fmaf(qs[t * 4 + 2][d], kd, a2);
+        a3 = fmaf(qs[t * 4 + 3][d], kd, a3);
+      }
+      if (b < nb && b < (base_eff + t + 1) / 4) {
+        float s = 0.f;
+        s += fmaxf(0.f, a0);
+        s += fmaxf(0.f, a1);
+        s += fmaxf(0.f, a2);
+        s += fmaxf(0.f, a3);
+        out[(size_t)t * score_stride + b] = s * 0.08838834764831845f;
+      }
+    }
+    __syncthreads();  // before the next tile overwrites ks
+  }
+}
+
+// ---------------------------------------------------------------------------
+// k_index_select_pos_comb: single/multi-query combined-score selector for decode & verify
 // hot path. The block reads t = *pos (a device scalar) and routes to the exact
 // same algorithm the engine already runs for that n, so the output is
 // bit-identical to k_index_select<4, 512, true> / k_index_select<8, 1024, true>
@@ -981,7 +1071,7 @@ k_index_select_pos_comb(const float* __restrict__ scores, int stride,
   __shared__ int sh[2];
   __shared__ int s_passcnt, s_passbyte, s_cntgt;
   __shared__ int s_nsel, s_ncand, s_eq;
-  const int q = blockIdx.x, t = pos ? *pos : first + q, n = (t + 1) / 4;
+  const int q = blockIdx.x, t = pos ? *pos + q : first + q, n = (t + 1) / 4;
   const int tid = threadIdx.x;
   if (n <= g_index_budget_d) {
     for (int i = tid; i < g_index_budget_d; i += 256)
