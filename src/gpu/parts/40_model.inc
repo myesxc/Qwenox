@@ -2917,14 +2917,19 @@ struct GpuModel {
       CK(hipMemcpy(d_ropecs, h_ropecs_.data(),
                    (size_t)P * 32 * sizeof(float2), hipMemcpyHostToDevice));
     } else {
-      set_vbase(base);
+      // WP5-2: set_vbase() records a hipEvent and, on ring-slot reuse, calls
+      // hipEventSynchronize — both illegal under hipStreamBeginCapture. In the
+      // unified graph d_vbase is written by the graph-head H2D node from the
+      // pinned p_vgbase, so the first QSA layer (l == 3) records an
+      // in-graph k_rope_cs(vbptr()) and every later layer hits the cache.
+      if (!vg_capturing_) set_vbase(base);
       k_rope_cs<<<(P * 32 + 255) / 256, 256, 0, g_str>>>(d_ropecs, base, P,
                                                          vbptr());
     }
     ropecs_base_ = base;
     ropecs_P_ = P;
     ropecs_gen_ = mrope_gen_;
-    dump_rope_cs(base, P);
+    if (!vg_capturing_) dump_rope_cs(base, P);  // sync+D2H dump (debug env)
   }
 
   // ---- GDN front fusion (QWENOX_GDN_PRE, default on; =0 off) --------------
@@ -14641,6 +14646,7 @@ struct GpuModel {
   struct VGraph {
     hipGraphExec_t seg[kVGMaxSeg] = {};
     int nseg = 0;  // 0 = not built, -1 = capture failed (permanent fallback)
+    bool uni = false;  // WP5-2: seg[0] is one full-layer unified graph
     // Capture-time host flag baked into the captured segments: spec_snap
     // turns on per-row rollback snapshots (k_gdn_rowsave/d_csnap/d_iproj_snap),
     // which do not run inside the replayed graph. mtp_tap_capture is never
@@ -14664,19 +14670,46 @@ struct GpuModel {
   int* p_vgtok = nullptr;          // pinned token staging for seg 0's H2D node
   int* p_vgbase = nullptr;         // pinned base staging for the d_vbase write
 
+  // WP5-2: unified single-graph verify (vg_uni) master switch. Default on;
+  // QWENOX_VGRAPH_UNI=0 reverts to the P3-B segmented graphs / eager path.
+  static bool vgraph_uni_on() { return !env_zero("QWENOX_VGRAPH_UNI"); }
+  // A P in [2,9] round may be captured as ONE full-layer graph only when the
+  // whole indexer is capture-safe: the WP5-1 zero-gather v9 path (P <= 9) has
+  // a fixed grid and is purely *d_vbase driven, index_f32's iproj_sgemm is
+  // left out (not audited capture-safe), and the P3-B bisect envs must be off.
+  bool vgraph_uni_eligible(int P) const {
+    if (!vgraph_uni_on()) return false;
+    if (P < 2 || P > 9) return false;
+    if (!index_batch_fast_on()) return false;
+    if (!index_score64 || !index_sel2p) return false;
+    if (index_f32) return false;
+    if (getenv("QWENOX_VGDUMP") || getenv("QWENOX_VGRAPH_SEGS") ||
+        getenv("QWENOX_VGRAPH_NOPLE") || getenv("QWENOX_VGRAPH_NOGDN") ||
+        getenv("QWENOX_VGRAPH_NOEMB") || getenv("QWENOX_SEG_REP") ||
+        getenv("QWENOX_MOE_UNION_LOG") || getenv("QWENOX_MOE_TOPIDS_DUMP") ||
+        getenv("QWENOX_ATDUMP"))
+      return false;
+    return true;
+  }
+
   bool vgraph_ok(int P, int base) {
 #ifdef _WIN32
-    // Windows WDDM ABBA measurement (batch1-decode-20261125): 13-segment
-    // hipGraphLaunch + ple_drop_all/ple_join is ~3-5% slower than eager verify;
-    // default off on Windows (like QWENOX_SE_PAR), opt in via QWENOX_VGRAPH=1.
-    static const bool off = [] {
+    // Windows WDDM ABBA measurement (batch1-decode-20261125): the 13-segment
+    // hipGraphLaunch + ple flight was ~3-5% slower than eager verify. WP5-2:
+    // with QWENOX_VGRAPH unset (or empty) a round defaults ON only when the
+    // unified single-graph path is eligible; other P stays eager. An explicit
+    // QWENOX_VGRAPH keeps its old meaning ("0" off, any other value on).
+    static const int vg_flag = [] {
       const char* e = getenv("QWENOX_VGRAPH");
-      return !(e && e[0] != '\0' && e[0] != '0');
+      return (e && e[0] != '\0') ? (e[0] == '0' ? 0 : 1) : -1;
     }();
+    if (vg_flag == 0) return false;
+    if (vg_flag < 0 && !vgraph_uni_eligible(P)) return false;
 #else
     static const bool off = env_zero("QWENOX_VGRAPH");
+    if (off) return false;
 #endif
-    if (off || !vbase_on()) return false;
+    if (!vbase_on()) return false;
     if ((dbg && !getenv("QWENOX_VGRAPH_DBG")) || perf || g_kprof_on)
       return false;
     if (P < 2 || P > kVGMaxP || base < g_index_first || base + P > maxctx) return false;
@@ -14717,6 +14750,83 @@ struct GpuModel {
               hipSuccess ||
           hipHostMalloc((void**)&p_vgbase, 4, hipHostMallocDefault) != hipSuccess)
         return false;
+    }
+    if (vgraph_uni_eligible(P)) {  // WP5-2: unified single-graph capture
+      kv_prepare(base, base + P);
+      // The graph records k_rope_cs at the first QSA layer; no eager boundary
+      // kernel really runs while capturing, so there is nothing to back up.
+      ropecs_base_ = -1;
+      xf16_src = nullptr;
+      injp_cur = -1;
+      injp_for.clear();
+      hipStream_t cap = nullptr;
+      if (hipStreamCreate(&cap) != hipSuccess) return false;
+      bool ok = true;
+      hipStream_t save = g_str;
+      g_str = cap;
+      g_kprof_mute = true;
+      vg_capturing_ = true;
+      auto end_seg = [&]() {
+        hipGraph_t gr = nullptr;
+        if (hipStreamEndCapture(cap, &gr) != hipSuccess || !gr) return false;
+        hipGraphExec_t ex = nullptr;
+        const bool iok =
+            hipGraphInstantiate(&ex, gr, nullptr, nullptr, 0) == hipSuccess;
+        (void)hipGraphDestroy(gr);
+        if (!iok) return false;
+        G.seg[G.nseg++] = ex;
+        return true;
+      };
+      if (hipStreamBeginCapture(cap, hipStreamCaptureModeGlobal) != hipSuccess)
+        ok = false;
+      if (ok) {
+        // Graph head: stream-ordered d_vbase copy from the pinned p_vgbase, so
+        // each replay only needs *p_vgbase = base on the host (same pinned-H2D
+        // lifetime as the pre-existing in-graph p_vgtok embed upload). The
+        // graph tail then advances d_pos/d_ringpos from *d_vbase + P.
+        CK(hipMemcpyAsync(d_vbase, p_vgbase, 4, hipMemcpyHostToDevice, g_str));
+        enq_embed_body(p_vgtok, P);
+        enq_layer_b(0, P, false, true, base, d_vbase, false);
+        if (ple_on) enq_ple_device_b(P, base, 0);
+        for (int l = 1; l < g_cfg.layers; l++) {
+          const bool fuse_prev = gr_scatter_norm && l > 1;
+          const bool flush_mlp = !gr_scatter_norm || l == g_cfg.layers - 1;
+          enq_layer_b(l, P, fuse_prev, flush_mlp, base, d_vbase,
+                      /*skip_qsa_idx=*/false);
+        }
+        if (gr_bf16)
+          k_bf16_to_f32<<<(10240 + 255) / 256, 256, 0, g_str>>>(
+              (const uint16_t*)d_Rb + (size_t)(P - 1) * 10240, d_R, 10240);
+        else
+          CK(hipMemcpyAsync(d_R, d_Rb + (size_t)(P - 1) * 10240, 10240 * 4,
+                            hipMemcpyDeviceToDevice, g_str));
+        batch_logits_device(P);
+        k_vgraph_tail_pos<<<1, 1, 0, g_str>>>(d_vbase, P, d_pos, d_ringpos);
+        ok = end_seg();
+        if (ok) {
+          G.uni = true;
+          G.bnd_injp_cur[0] = injp_cur;
+          G.bnd_injp_for[0] = injp_for;
+        }
+      }
+      g_str = save;
+      g_kprof_mute = false;
+      vg_capturing_ = false;
+      ropecs_base_ = -1;  // the captured round owns d_ropecs; expire the cache
+      xf16_src = nullptr;
+      injp_cur = -1;
+      injp_for.clear();
+      vz_dvb_ = nullptr;
+      (void)hipStreamSynchronize(cap);
+      (void)hipStreamDestroy(cap);
+      if (!ok || G.nseg != 1) {
+        for (int s = 0; s < G.nseg; s++) (void)hipGraphExecDestroy(G.seg[s]);
+        G.nseg = 0;
+        G.uni = false;
+        (void)hipGetLastError();  // clear any capture error
+        return false;
+      }
+      return true;
     }
     kv_prepare(base, base + P);
     // The eager boundary ops below (norm + indexer) execute for real during
@@ -14791,6 +14901,10 @@ struct GpuModel {
     for (int lq = 3; ok && lq < g_cfg.layers && G.nseg < seg_limit; lq += 4) {
       // The indexer reads d_xb, written by the layer's attention norm: run
       // the norm eagerly too, ahead of the indexer, outside the graph.
+      // ensure_rope_cs no longer re-asserts d_vbase while vg_capturing_ is set
+      // (WP5-2), so pin the capture base on this stream for the eager indexer.
+      *p_vgbase = base;
+      CK(hipMemcpyAsync(d_vbase, p_vgbase, 4, hipMemcpyHostToDevice, g_str));
       enq_layer_norm_b(lq, P, gr_scatter_norm && lq > 1);
       qsa_idx_b(lq, lq / 4, P, base);
       if (hipStreamBeginCapture(cap, hipStreamCaptureModeGlobal) != hipSuccess) {
@@ -14840,6 +14954,53 @@ struct GpuModel {
     return true;
   }
 
+  // WP5-2 unified-graph PLE gather gate: aggregate the mapped-file rows on the
+  // host directly into pinned staging instead of spawning a flight. Default
+  // on; QWENOX_VGRAPH_PLE_ZC=0 falls back to the flight path in vgraph_run.
+  static bool ple_verify_zc_on() { return !env_zero("QWENOX_VGRAPH_PLE_ZC"); }
+  // Zero-copy host PLE gather for one unified round. Walks the exact ple_cat
+  // history window (tokens[t-back], pre0/pre1 pads at the edge) and copies the
+  // g_ple_rb rows of mapped-file memory into pinned staging buffer 0 straight
+  // from ple_table->data — a live MapViewOfFile/mmap pointer on both platforms,
+  // exactly as ple_rows_fp8 already reads it. The staged bytes are bit-identical
+  // to a single-flight ple_spawn/ple_join of the same window.
+  void ple_verify_host_zc(const std::vector<int>& tokens) {
+    if (ple_fls[0].valid || ple_fls[0].inline_io || !ple_fls[0].pool.empty() ||
+        ple_fls[1].valid || ple_fls[1].inline_io || !ple_fls[1].pool.empty())
+      ple_drop_all();
+    if (ple_stg_ev_ok[0]) {
+      CK(hipEventSynchronize(ple_stg_ev[0]));
+      ple_stg_ev_ok[0] = false;
+    }
+    const int P = (int)tokens.size();
+    int64_t pre0, pre1;
+    ple_pre01(chist, pre0, pre1);
+    const uint8_t* addrs[16 * 16];  // P <= 16: at most 256 rows
+    size_t k = 0;
+    for (int t = 0; t < P; t++) {
+      auto cat = [&](int back) -> int64_t {
+        int j = t - back;
+        return j >= 0 ? tokens[j] : (j == -1 ? pre0 : pre1);
+      };
+      for (int h = 0; h < 16; h++, k++) {
+        int64_t mix = cat(0) * ple_mult[0] ^ (cat(1) * ple_mult[1]);
+        if (h >= 8) mix ^= cat(2) * ple_mult[2];
+        uint64_t row = (uint64_t)(ple_voff[h] + (int64_t)(mix % ple_vsz[h]));
+        addrs[k] = ple_table->data + row * g_ple_rb;
+        madvise((void*)(uintptr_t)((uintptr_t)addrs[k] & ~4095ull), 4096,
+                MADV_WILLNEED);
+      }
+    }
+#ifdef _WIN32
+    // one PrefetchVirtualMemory call covers the whole round's cold pages
+    os_prefetch_ple(addrs, (size_t)P * 16, g_ple_rb);
+#endif
+    for (int i = 0; i < P * 16; i++)
+      memcpy((uint8_t*)ple_eb + (size_t)i * g_ple_rb, addrs[i], g_ple_rb);
+    for (int tok : tokens) chist.push_back(tok);
+    ple_par = 1;  // the next gather writes buffer 1; buffer 0 stays for replay
+  }
+
   // One spec-verify round on the graphs: eager head (page backing, device
   // base, PLE gather, token staging), segment replays interleaved with the
   // eager per-QSA-layer indexer, eager tail (position mirrors + blocking
@@ -14847,6 +15008,47 @@ struct GpuModel {
   void vgraph_run(const std::vector<int>& tokens, int base, int* vout) {
     const int P = (int)tokens.size();
     VGraph& G = vg_[P - 2];
+    if (G.uni) {  // WP5-2: unified single-graph replay
+      // Host writes only the two pinned stagings (device base + tokens); the
+      // graph head copies them in and one hipGraphLaunch replays all layers,
+      // so there is no out-of-graph H2D to emit for d_vbase.
+      kv_prepare(base, base + P);
+      *p_vgbase = base;
+      vz_base_ = base;
+      vz_dvb_ = nullptr;
+      vz_rowtab_ = nullptr;
+      vz_rows_ = true;
+      if (ple_on) {
+        if (ple_verify_zc_on())
+          ple_verify_host_zc(tokens);
+        else {
+          ple_drop_all();  // one flight, fixed staging buffer 0
+          int64_t pre0, pre1;
+          ple_pre01(chist, pre0, pre1);
+          ple_spawn(ple_cur(), std::vector<int>(tokens), base, pre0, pre1,
+                    (uint8_t*)ple_eb, 0);
+          for (int t : tokens) chist.push_back(t);
+          ple_join(ple_cur());
+          ple_cur().valid = false;
+          ple_par = 1;
+        }
+      }
+      memcpy(p_vgtok, tokens.data(), (size_t)P * 4);
+      CK(hipGraphLaunch(G.seg[0], g_str));
+      // Graph replay runs no host code: restore the HC inject-partials state
+      // the capture left after the final layer.
+      injp_cur = G.bnd_injp_cur[0];
+      injp_for = G.bnd_injp_for[0];
+      xf16_src = nullptr;  // a new batch invalidates the bf16 conversion cache
+      ropecs_base_ = -1;   // d_ropecs now belongs to the replay; expire cache
+      pos = base + P;
+      ple_ringpos = (base + P) % 9;  // d_pos/d_ringpos updated by the graph tail
+      if (vout) {
+        argmax_rows(d_logits_b, g_cfg.vocab, P, d_amx_cand, d_argmax_arr, g_str);
+        CK(hipMemcpy(vout, d_argmax_arr, (size_t)P * 4, hipMemcpyDeviceToHost));
+      }
+      return;
+    }
     if (d_iraw) vg_dump_buf("irH0", 2, d_iraw, 512 * 4);  // P3-B bisect
     kv_prepare(base, base + P);
     *p_vgbase = base;
@@ -14968,13 +15170,19 @@ struct GpuModel {
                 P);
         return false;
       }
-      fprintf(stderr, "verify graphs captured (P=%d, %d segments)\n", P, G.nseg);
+      if (G.uni)
+        fprintf(stderr, "verify graphs captured (P=%d, 1 segment, unified=1)\n",
+                P);
+      else
+        fprintf(stderr, "verify graphs captured (P=%d, %d segments)\n", P,
+                G.nseg);
       crashdiag::note("verify graphs captured P=%d base=%d", P, base);
       // QWENOX_VGRAPH_NOLAUNCH (debug): capture once, then stay eager forever —
       // isolates capture-time side effects from replay effects.
       if (getenv("QWENOX_VGRAPH_NOLAUNCH")) {
         for (int s = 0; s < G.nseg; s++) (void)hipGraphExecDestroy(G.seg[s]);
         G.nseg = -1;
+        G.uni = false;
         return false;
       }
     }

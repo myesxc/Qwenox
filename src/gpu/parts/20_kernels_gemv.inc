@@ -2792,6 +2792,16 @@ __global__ void k_step_incr(int* __restrict__ d_pos, int* __restrict__ d_ringpos
   *d_pos += 1;
   *d_ringpos = (*d_ringpos + 1) % 9;
 }
+// WP5-2 unified verify graph tail: advance the position mirrors on the GPU
+// from *d_vbase + P (replaces the pageable hipMemcpyAsync d_pos/d_ringpos in
+// vgraph_run's tail, which made WDDM drain the stream for the stack copies).
+__global__ void k_vgraph_tail_pos(const int* __restrict__ d_vbase, int P,
+                                  int* __restrict__ d_pos,
+                                  int* __restrict__ d_ringpos) {
+  const int np = *d_vbase + P;
+  *d_pos = np;
+  *d_ringpos = np % 9;
+}
 __global__ void k_step_incr_amx(int* __restrict__ d_pos, int* __restrict__ d_ringpos,
                                 const int* __restrict__ d_amx, int* __restrict__ p_amx) {
   *d_pos += 1;

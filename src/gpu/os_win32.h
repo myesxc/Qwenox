@@ -56,9 +56,9 @@ static inline void os_prefetch_ple(const uint8_t* const* addrs, size_t n, size_t
   QueryPerformanceFrequency(&fr);
   if ((double)(pt1.QuadPart - pt0.QuadPart) * 1e6 / (double)fr.QuadPart < 100.0)
     return;
-  Win32VmRange vr[64];
+  Win32VmRange vr[160];  // 16*P <= 144 rows for P <= 9: whole round in one call
   ULONG_PTR cnt = 0;
-  for (size_t i = 0; i < n && cnt < 64; i++) {
+  for (size_t i = 0; i < n && cnt < 160; i++) {
     uintptr_t p0 = (uintptr_t)addrs[i] & ~(uintptr_t)4095;
     uintptr_t p1 = ((uintptr_t)addrs[i] + rb - 1) & ~(uintptr_t)4095;
     SIZE_T bytes = (SIZE_T)(p1 - p0 + 4096);
