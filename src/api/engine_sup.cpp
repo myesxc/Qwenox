@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "../engine_net.h"
@@ -556,6 +557,9 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
     // 开关 → 引擎环境变量（引擎只查存在性）。API 进程长存、start 可反复调
     // 用：只清理由我们设置的变量，用户预先 export 的同名变量不动。
     static bool s_nospec_by_us = false, s_drafter_by_us = false;
+    // Batch-6: service.conf 的扩展调优键 -> QWENOX_<key>。记录由本进程设置过的
+    // 变量名，清空时只退我们用过的，不动外部预置的 QWENOX_*。
+    static std::unordered_set<std::string> s_ext_by_us;
     auto env_toggle = [](const char* key, const char* val, bool on, bool* by_us) {
       if (on) {
         if (!getenv(key)) {
@@ -568,7 +572,65 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
       }
     };
     env_toggle("QWENOX_NOSPEC", "1", mtp_off, &s_nospec_by_us);
-    env_toggle("QWENOX_DRAFTER", "mtp", ngram_off, &s_drafter_by_us);
+    auto ext_forward = [&](const char* key) {
+      const std::string env_key = std::string("QWENOX_") + key;
+      const std::string val = svcconf::cfg(conf, key, "");
+      if (!val.empty()) {
+        SetEnvironmentVariableA(env_key.c_str(), val.c_str());
+        s_ext_by_us.insert(env_key);
+      } else if (s_ext_by_us.erase(env_key)) {
+        SetEnvironmentVariableA(env_key.c_str(), nullptr);
+      }
+    };
+    static const char* kExtKeys[] = {
+        "PREFILL_RESUME", "PREFILL_RESUME_STEP", "PREFILL_RESUME_MS",
+        "RCKPT_RESUME_MIN",
+        "DECODE_PF", "DECODE_PF_BLOCKS", "SE_PAR", "SE_PAR_V",
+        "SPEC_CONF", "SAMPLED_GATE",
+        "QDV1", "QDV1_DTYPE", "QDV1_SAMPLE",
+        "VGRAPH", "VGRAPH_UNI", "VGRAPH_PLE_ZC",
+        "INDEX_POS_FAST", "INDEX_BATCH_FAST",
+        "GDN_STEP_OLD", "GDN_PREP_FUSE", "GDN_STEP_GN", "GDN_VERIFY_GN",
+        "MOE_I4R_ARITH", "QSA_VERIFY_SPLIT", "UNIFIED_GRAPH", "QSA_FUSE",
+        "HCF_MOE_POST",
+        "PLE_MAP", "WIN_PLE_PREFETCH", "WIN_PLE_WSEX",
+        "NGRAM_SNAP", "NGRAM_VGRAPH", "MTP_GRAPH",
+        "Q8_PREFILL_RATIO", "CKPT_MIN_GAP",
+    };
+    for (const char* k : kExtKeys) ext_forward(k);
+    if (ngram_off) {
+      // NGRAM=0：QWENOX_DRAFTER=mtp 优先（PLE 表照常映射，只是不用于起草）。
+      s_ext_by_us.erase("QWENOX_DRAFTER");
+      env_toggle("QWENOX_DRAFTER", "mtp", true, &s_drafter_by_us);
+    } else {
+      // 转发 conf 的 DRAFTER；与 s_drafter_by_us 协调，ngram_off 来回切换时
+      // 不会误清 conf 配置的 DRAFTER，也不会覆盖外部预置的 QWENOX_DRAFTER。
+      const std::string drafter = svcconf::cfg(conf, "DRAFTER", "");
+      const std::string env_key = "QWENOX_DRAFTER";
+      if (!drafter.empty()) {
+        SetEnvironmentVariableA(env_key.c_str(), drafter.c_str());
+        s_ext_by_us.insert(env_key);
+      } else {
+        const bool ours = s_ext_by_us.erase(env_key) || s_drafter_by_us;
+        if (ours) SetEnvironmentVariableA(env_key.c_str(), nullptr);
+      }
+      s_drafter_by_us = false;
+    }
+    // DRAFT_VOCAB_FILE（QDV1 子词表）：相对路径以 root 为基准，转发成引擎变量。
+    {
+      std::string dvf = svcconf::cfg(conf, "DRAFT_VOCAB_FILE", "");
+      const std::string env_key = "QWENOX_DRAFT_VOCAB_FILE";
+      if (!dvf.empty()) {
+        const bool abs = (dvf.size() >= 2 && dvf[1] == ':') ||
+                         dvf.compare(0, 2, "\\\\") == 0 ||
+                         dvf[0] == '/' || dvf[0] == '\\';
+        if (!abs) dvf = root + "\\" + dvf;
+        SetEnvironmentVariableA(env_key.c_str(), dvf.c_str());
+        s_ext_by_us.insert(env_key);
+      } else if (s_ext_by_us.erase(env_key)) {
+        SetEnvironmentVariableA(env_key.c_str(), nullptr);
+      }
+    }
     // GGUF：MTP sidecar 不是位置参数而是 QWENOX_GGUF_MTP。conf 里没有
     // GGUF_MTP_FILE 键 = 不设（引擎在分片目录自动找唯一的 mtp-*.gguf）；键显式
     // 置空或 MTP 开关关闭 = "none"（引擎不投机；Windows 环境变量无法可靠地传空串）。

@@ -12190,7 +12190,7 @@ struct GpuModel {
         CK(hipMemcpyAsync(d_pos, &pos, 4, hipMemcpyHostToDevice, g_str));
         CK(hipMemcpyAsync(d_ringpos, &ple_ringpos, 4, hipMemcpyHostToDevice, g_str));
         tokens.resize(keep + 1);
-        verify(tokens, base);
+        replay_ng_prefix(tokens, base);
         CK(hipStreamSynchronize(g_str));
         replay_ms += elapsed(t);
         ++last_spec_rollbacks;
@@ -12263,6 +12263,36 @@ struct GpuModel {
     restore_dR_row(keep, 0);
     chist.resize(history_size);
     chist.insert(chist.end(), tokens.begin(), tokens.begin() + keep + 1);
+  }
+
+  // QWENOX_NGRAM_VGRAPH (Batch-6): ngram reject/replay fast path. Default on;
+  // 0 = always use the eager prefill replay. Replays tokens[0..keep]
+  // (keep = tokens.size()-1) after the caller restored ngram_ckpt_restore()
+  // plus chist/pos/ple_ringpos. When the unified verify graph is live and the
+  // prefix is snapshot-eligible, the graph replays the batch and gdn_commit
+  // repaints S from the saved rows (same 0-ULP result as the eager path);
+  // otherwise the eager prefill_batch fallback runs unchanged.
+  static bool ngram_vgraph_on() {
+    static const bool on = !env_zero("QWENOX_NGRAM_VGRAPH");
+    return on;
+  }
+  void replay_ng_prefix(const std::vector<int>& tokens, int base) {
+    const int keep = (int)tokens.size() - 1;
+    if (ngram_vgraph_on() && keep >= 1 && keep <= 8 && ngram_snap_ok(keep)) {
+      spec_snap = true;
+      vsnap_row0_ = 0;
+      const bool ok = verify_graph_round_try(tokens, base, nullptr);
+      spec_snap = false;
+      if (ok) {
+        gdn_commit(keep + 1);
+        if (!ple_on) chist.insert(chist.end(), tokens.begin(), tokens.end());
+        return;
+      }
+    }
+    ngram_verify_active = true;
+    prefill_batch(tokens, base, ngram_legacy_final, true);
+    ngram_verify_active = false;
+    if (!ple_on) chist.insert(chist.end(), tokens.begin(), tokens.end());
   }
 
   // Adaptive MTP draft length, active when a spec_loop* is entered with
@@ -13151,7 +13181,7 @@ struct GpuModel {
           CK(hipMemcpyAsync(d_ringpos, &ple_ringpos, 4, hipMemcpyHostToDevice,
                             g_str));
           tokens.resize(keep + 1);
-          verify_ng(tokens, base);
+          replay_ng_prefix(tokens, base);
           CK(hipStreamSynchronize(g_str));
           replay_ms += elapsed(t);
           ++ng_roll;
@@ -13207,17 +13237,23 @@ struct GpuModel {
           std::vector<int> tokens{cur_c};
           tokens.insert(tokens.end(), draft.begin() + di,
                         draft.begin() + di + cs);
+          std::vector<int> targets(tokens.size());
           auto t = std::chrono::steady_clock::now();
           if (use_snap) {
             spec_snap = true;
             vsnap_row0_ = 0;
-            prefill_batch(tokens, base, false, true);
+            const bool vg_hit = ngram_vgraph_on() &&
+                                verify_graph_round_try(tokens, base,
+                                                       targets.data());
+            if (!vg_hit) {
+              prefill_batch(tokens, base, false, true);
+              batch_argmax((int)tokens.size(), targets.data());
+            }
             spec_snap = false;
           } else {
             verify_ng(tokens, base);
+            batch_argmax((int)tokens.size(), targets.data());
           }
-          std::vector<int> targets(tokens.size());
-          batch_argmax((int)tokens.size(), targets.data());
           verify_ms += elapsed(t);
           int a = 0;
           while (a < cs && draft[di + a] == targets[a]) ++a;
@@ -13252,7 +13288,7 @@ struct GpuModel {
             CK(hipMemcpyAsync(d_ringpos, &ple_ringpos, 4,
                               hipMemcpyHostToDevice, g_str));
             tokens.resize(keep + 1);
-            verify_ng(tokens, base);
+            replay_ng_prefix(tokens, base);
             CK(hipStreamSynchronize(g_str));
             replay_ms += elapsed(t);
             ++ng_roll;
@@ -14046,7 +14082,7 @@ struct GpuModel {
           CK(hipMemcpyAsync(d_ringpos, &ple_ringpos, 4, hipMemcpyHostToDevice,
                             g_str));
           tokens.resize(keep + 1);
-          verify_ng(tokens, base);
+          replay_ng_prefix(tokens, base);
           CK(hipStreamSynchronize(g_str));
           replay_ms += elapsed(t);
           ++ng_roll;
@@ -14102,29 +14138,43 @@ struct GpuModel {
           std::vector<int> tokens{cur_c};
           tokens.insert(tokens.end(), draft.begin() + di,
                         draft.begin() + di + cs);
+          const int ngP = (int)tokens.size();
+          bool vg_hit = false;
           auto t = std::chrono::steady_clock::now();
           if (use_snap) {
             spec_snap = true;
             vsnap_row0_ = 0;
-            prefill_batch(tokens, base, false, true);
+            static const bool svf = !env_zero("QWENOX_SVF");
+            static const bool vg_sample = !env_zero("QWENOX_VGRAPH_SAMPLE");
+            vg_hit = ngram_vgraph_on() && svf && vg_sample &&
+                     verify_graph_round_try(tokens, base, nullptr);
+            if (!vg_hit) prefill_batch(tokens, base, false, true);
             spec_snap = false;
           } else {
             verify_ng(tokens, base);
           }
-          const int ngP = (int)tokens.size();
           bool smg_v = false;
           if (smg) {
             // Row a of this chunk is prepared with draft[0..di+a) in the
             // penalty history (the walk only reaches it via matching draws).
             const int pfx = sms_prefix_upload(sampler, draft.data(), di, ngP);
             if (pfx >= 0) {
-              batch_logits_device(ngP);
+              if (!vg_hit) batch_logits_device(ngP);
               smg_v =
                   sms_topk_rows(d_logits_b, g_cfg.vocab, ngP, sampler.top_k,
                                 pfx > 0, sms_out_ids.data(), sms_out_vals.data());
             }
           }
-          if (!smg_v) batch_logits(ngP, verify_logits);
+          if (!smg_v) {
+            if (vg_hit) {
+              verify_logits.resize((size_t)ngP * g_cfg.vocab);
+              CK(hipMemcpy(verify_logits.data(), d_logits_b,
+                           verify_logits.size() * sizeof(float),
+                           hipMemcpyDeviceToHost));
+            } else {
+              batch_logits(ngP, verify_logits);
+            }
+          }
           const int smk = sampler.top_k;
           verify_ms += elapsed(t);
           std::vector<typename Sampler::SDist> p_sd(smg_v ? ngP : 0);
@@ -14182,7 +14232,7 @@ struct GpuModel {
             CK(hipMemcpyAsync(d_ringpos, &ple_ringpos, 4,
                               hipMemcpyHostToDevice, g_str));
             tokens.resize(keep + 1);
-            verify_ng(tokens, base);
+            replay_ng_prefix(tokens, base);
             CK(hipStreamSynchronize(g_str));
             replay_ms += elapsed(t);
             ++ng_roll;

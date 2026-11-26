@@ -88,18 +88,22 @@ $defaults = [ordered]@{
     HCF_MOE_POST = '1'
     PLE_MAP = '1'
     WIN_PLE_PREFETCH = '1'
+    WIN_PLE_WSEX = '1'
     NGRAM_SNAP = '1'
+    NGRAM_VGRAPH = '1'
     GDN_VERIFY_GN = '1'
     INDEX_BATCH_FAST = '1'
     VGRAPH_UNI = '1'
     VGRAPH_PLE_ZC = '1'
     MTP_GRAPH = '1'
+    Q8_PREFILL_RATIO = '72'
+    CKPT_MIN_GAP = '64'
 }
 $engineEnvironment = [ordered]@{}
 foreach ($entry in $defaults.GetEnumerator()) {
     $value = Read-Setting $entry.Key $entry.Value
     switch ($entry.Key) {
-        { $_ -in 'DECODE_PF', 'SE_PAR', 'SE_PAR_V', 'PREFILL_RESUME', 'QDV1', 'QDV1_SAMPLE', 'VGRAPH', 'INDEX_POS_FAST', 'GDN_STEP_OLD', 'MOE_I4R_ARITH', 'GDN_PREP_FUSE', 'UNIFIED_GRAPH', 'GDN_STEP_GN', 'QSA_FUSE', 'HCF_MOE_POST', 'PLE_MAP', 'WIN_PLE_PREFETCH', 'NGRAM_SNAP', 'GDN_VERIFY_GN', 'INDEX_BATCH_FAST', 'VGRAPH_UNI', 'VGRAPH_PLE_ZC', 'MTP_GRAPH' } {
+        { $_ -in 'DECODE_PF', 'SE_PAR', 'SE_PAR_V', 'PREFILL_RESUME', 'QDV1', 'QDV1_SAMPLE', 'VGRAPH', 'INDEX_POS_FAST', 'GDN_STEP_OLD', 'MOE_I4R_ARITH', 'GDN_PREP_FUSE', 'UNIFIED_GRAPH', 'GDN_STEP_GN', 'QSA_FUSE', 'HCF_MOE_POST', 'PLE_MAP', 'WIN_PLE_PREFETCH', 'WIN_PLE_WSEX', 'NGRAM_SNAP', 'NGRAM_VGRAPH', 'GDN_VERIFY_GN', 'INDEX_BATCH_FAST', 'VGRAPH_UNI', 'VGRAPH_PLE_ZC', 'MTP_GRAPH' } {
             if ($value -notmatch '^[01]$') { throw ($entry.Key + ' 必须为 0 或 1。') }
         }
         'QDV1_DTYPE' {
@@ -111,7 +115,7 @@ foreach ($entry in $defaults.GetEnumerator()) {
         'DRAFT_VOCAB_FILE' {
             if ($value -and -not (Test-Path -LiteralPath $value)) { throw ('找不到 DRAFT_VOCAB_FILE: ' + $value) }
         }
-        { $_ -in 'PREFILL_RESUME_STEP', 'PREFILL_RESUME_MS', 'RCKPT_RESUME_MIN' } {
+        { $_ -in 'PREFILL_RESUME_STEP', 'PREFILL_RESUME_MS', 'RCKPT_RESUME_MIN', 'Q8_PREFILL_RATIO', 'CKPT_MIN_GAP' } {
             if ($value -notmatch '^[0-9]+$' -or [uint64]$value -gt [int]::MaxValue) {
                 throw ($entry.Key + ' 必须为 0 到 2147483647 的整数。')
             }
