@@ -128,7 +128,10 @@ struct GpuModel {
     const int v = e ? atoi(e) : -1;
     ng_legacy = v == 0;
     ng_cs_fixed = v > 0;
-    ng_cs = ng_cs_fixed ? std::max(1, std::min(64, v)) : 16;
+    // Start adaptive chunk at 8 so cs+1 <= 9 (kVSnapRows) uses zero-replay
+    // spec_snap rollback (~56 ms vs ~160 ms on false positives); full accepts
+    // still double 8 -> 16 -> 32 -> 64.
+    ng_cs = ng_cs_fixed ? std::max(1, std::min(64, v)) : 8;
   }
   // Adaptive ngram gate (chain drafters): the ngram leg only pays on
   // repetitive content. Track the draft-token accept ratio with an EMA over
@@ -174,7 +177,8 @@ struct GpuModel {
       ++rounds;
       last_full = keep >= proposed;
       ema += ((double)keep / std::max(1, proposed) - ema) * 0.25;
-      if (rounds >= 4 && ema < 0.7 && cd == 0) cd = 32;
+      if (((rounds >= 2 && ema < 0.6) || (rounds >= 4 && ema < 0.7)) && cd == 0)
+        cd = 32;
     }
   };
   NgGate ng_gate;
@@ -11959,6 +11963,40 @@ struct GpuModel {
     const float* p=d_ckpt+(ckpt_S+ckpt_convst)/4; CK(hipMemcpyAsync(d_ring,p,ckpt_ring,hipMemcpyDeviceToDevice,g_str)); p+=ckpt_ring/4;
     if(ckpt_iraw) CK(hipMemcpyAsync(d_iraw,p,ckpt_iraw,hipMemcpyDeviceToDevice,g_str));
   }
+  bool ngram_snap_ok(int cs) const {
+    static const bool on = !env_zero("QWENOX_NGRAM_SNAP");
+    return on && !ngram_legacy_final && !ngram_legacy_gdn &&
+           cs >= 1 && cs + 1 <= kVSnapRows;
+  }
+  void ngram_snap_finish(int base, int keep, int cs, size_t history_size,
+                         const std::vector<int>& tokens, bool full_ok) {
+    if (full_ok) {
+      gdn_commit(cs + 1);
+      chist.resize(history_size);
+      chist.insert(chist.end(), tokens.begin(), tokens.end());
+      return;
+    }
+    const int ngdn = g_cfg.layers - g_cfg.layers / 4;
+    gdn_commit(keep + 1);
+    CK(hipMemcpyAsync(d_convst, d_csnap + (size_t)keep * ngdn * 3 * 10240,
+                      (size_t)ngdn * 3 * 10240 * 4, hipMemcpyDeviceToDevice, g_str));
+    if (ckpt_iraw)
+      k_iraw_restore<<<g_cfg.layers / 4, 128, 0, g_str>>>(
+          d_iproj_snap, d_ckpt + (ckpt_S + ckpt_convst + ckpt_ring) / 4,
+          d_iraw, base, base + keep, kVSnapRows);
+    const float* ckring = d_ckpt + (ckpt_S + ckpt_convst) / 4;
+    for (int p = base + keep + 1; p <= base + cs; p++)
+      CK(hipMemcpyAsync(d_ring + (size_t)(p % 9) * 10240,
+                        ckring + (size_t)(p % 9) * 10240, 10240 * 4,
+                        hipMemcpyDeviceToDevice, g_str));
+    pos = base + keep + 1;
+    ple_ringpos = pos % 9;
+    CK(hipMemcpyAsync(d_pos, &pos, 4, hipMemcpyHostToDevice, g_str));
+    CK(hipMemcpyAsync(d_ringpos, &ple_ringpos, 4, hipMemcpyHostToDevice, g_str));
+    restore_dR_row(keep, 0);
+    chist.resize(history_size);
+    chist.insert(chist.end(), tokens.begin(), tokens.begin() + keep + 1);
+  }
 
   // Adaptive MTP draft length, active when a spec_loop* is entered with
   // gamma == 0 (API: sampling with QWENOX_SPEC_GAMMA unset; offline: --gamma 0).
@@ -12896,12 +12934,21 @@ struct GpuModel {
           const int cs = std::min(ng_cs, (int)draft.size() - di);
           const int base = pos;
           const size_t history_size = chist.size();
-          ngram_ckpt_save();
+          const bool use_snap = ngram_snap_ok(cs);
+          if (use_snap) mtp_ckpt_save();
+          else ngram_ckpt_save();
           std::vector<int> tokens{cur_c};
           tokens.insert(tokens.end(), draft.begin() + di,
                         draft.begin() + di + cs);
           auto t = std::chrono::steady_clock::now();
-          verify_ng(tokens, base);
+          if (use_snap) {
+            spec_snap = true;
+            vsnap_row0_ = 0;
+            prefill_batch(tokens, base, false, true);
+            spec_snap = false;
+          } else {
+            verify_ng(tokens, base);
+          }
           std::vector<int> targets(tokens.size());
           batch_argmax((int)tokens.size(), targets.data());
           verify_ms += elapsed(t);
@@ -12916,7 +12963,16 @@ struct GpuModel {
             if (emit && !emit(targets[a])) stop = true;
             else out.push_back(targets[a]);
           }
-          if (keep != cs) {
+          if (use_snap) {
+            t = std::chrono::steady_clock::now();
+            const bool full_ok = !stop && keep == cs;
+            ngram_snap_finish(base, keep, cs, history_size, tokens, full_ok);
+            if (keep != cs) {
+              replay_ms += elapsed(t);
+              ++ng_roll;
+              round_full = false;
+            }
+          } else if (keep != cs) {
             // Mid-chunk rejection (or consumer stop): rows keep+1..cs
             // polluted the state — restore this chunk's checkpoint and
             // replay exactly its committed prefix. The round ends here.
@@ -13773,12 +13829,21 @@ struct GpuModel {
           const int cs = std::min(ng_cs, (int)draft.size() - di);
           const int base = pos;
           const size_t history_size = chist.size();
-          ngram_ckpt_save();
+          const bool use_snap = ngram_snap_ok(cs);
+          if (use_snap) mtp_ckpt_save();
+          else ngram_ckpt_save();
           std::vector<int> tokens{cur_c};
           tokens.insert(tokens.end(), draft.begin() + di,
                         draft.begin() + di + cs);
           auto t = std::chrono::steady_clock::now();
-          verify_ng(tokens, base);
+          if (use_snap) {
+            spec_snap = true;
+            vsnap_row0_ = 0;
+            prefill_batch(tokens, base, false, true);
+            spec_snap = false;
+          } else {
+            verify_ng(tokens, base);
+          }
           const int ngP = (int)tokens.size();
           bool smg_v = false;
           if (smg) {
@@ -13829,7 +13894,16 @@ struct GpuModel {
             if (emit && !emit(cont, cont_lp)) stop = true;
             else out.push_back(cont);
           }
-          if (keep != cs) {
+          if (use_snap) {
+            t = std::chrono::steady_clock::now();
+            const bool full_ok = !stop && keep == cs;
+            ngram_snap_finish(base, keep, cs, history_size, tokens, full_ok);
+            if (keep != cs) {
+              replay_ms += elapsed(t);
+              ++ng_roll;
+              round_full = false;
+            }
+          } else if (keep != cs) {
             // Mid-chunk rejection: restore + replay only this chunk's
             // committed prefix (the greedy block has the full commentary).
             t = std::chrono::steady_clock::now();
