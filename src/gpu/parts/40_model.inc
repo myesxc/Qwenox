@@ -2046,6 +2046,12 @@ struct GpuModel {
       (void)hipFree(d_dv_ids);
       d_dv_ids = nullptr;
     }
+    for (int t = 0; t < 2; t++)  // WP5-3: single-step MTP draft graphs
+      for (int m = 0; m < 3; m++)
+        if (mtp_g_exec_[t][m]) {
+          (void)hipGraphExecDestroy(mtp_g_exec_[t][m]);
+          mtp_g_exec_[t][m] = nullptr;
+        }
     if (cvec_.on()) {
       CK(hipDeviceSynchronize());  // no cvec kernel may still read the vectors
       cvec_.release();
@@ -10645,10 +10651,151 @@ struct GpuModel {
     }
   }
 
+  // ---- WP5-3: single-step MTP draft hipGraph cache ------------------------
+  // [tap_idx: 0=d_R, 1=d_mR][mode: 0=greedy_amx, 1=full_logits, 2=dv_logits]
+  // The graphs bake only fixed device pointers (this slot's d_mpos/d_mtok/
+  // d_ptab and the shared scratch), so mtp_graph_ok requires nslots == 1 plus
+  // the fully fixed-grid kernel matrix below. QWENOX_MTP_GRAPH=0 reverts to
+  // the raw Eager path with zero behavior change.
+  hipGraphExec_t mtp_g_exec_[2][3] = {};
+  int mtp_g_state_[2][3] = {};  // 0=unbuilt, 1=ready, -1=failed (permanent fallback)
+  int mtp_g_warm_[2][3] = {};   // 1 eager warmup before capture (warms norms/rope/descriptors)
+  bool mtp_capturing_ = false;
+  bool mtp_host_logits_ = false;  // mirrors the eager host_logits gate for mtp_step_body
+  static bool mtp_graph_on() { return !env_zero("QWENOX_MTP_GRAPH"); }
+
+  bool mtp_graph_ok(const float* tap, const std::vector<float>* host_logits) {
+    if (!mtp_graph_on()) return false;
+    if (nslots != 1 || dbg || perf || g_kprof_on) return false;
+    // Multimodal mrope (d_rdelta baking), dense QSA, cvec probes and viz taps
+    // are outside the audited capture surface; stay Eager for those.
+    if (mrope_active_ || qsa_dense || cvec_.probe_on() || viz::on()) return false;
+    // index_scores_pos/index_select route through the fixed-grid pos_comb
+    // selector only on the fused fast path; the old rocPRIM path is not
+    // audited capture-safe, so require the fast gate.
+    if (!index_pos_fast_on()) return false;
+    if (getenv("QWENOX_LT_FORGET")) return false;  // LT cache eviction invalidates warmup
+    if (!gg_mtp_on()) {
+      const Tensor* t_dn = ckpt.find("mtp.layers.0.mlp.experts.down_proj.weight");
+      if (!t_dn || !moe_down_direct(g_cfg.topk, wview(*t_dn)))
+        return false;  // keep atomic non-deterministic down path eager
+    }
+    if (host_logits != nullptr) return false;
+    if (tap != d_R && tap != d_mR) return false;
+    return true;
+  }
+
+  // Core launch sequence shared by the Eager and captured paths. Every kernel
+  // is a fixed grid over fixed device pointers; ensure_hcnorm/ensure_norm256/
+  // ensure_rope_tab hit their caches after the first Eager warmup call, so
+  // nothing illegal (hipMalloc / hipMemcpy / host readback) runs on capture.
+  void mtp_step_body(const float* tap, bool argmax_out, bool dv_sample,
+                     int* amx_dst) {
+    mtp_input_1(tap);
+    // win_kick() records a hipEvent on the default stream; that is illegal
+    // while capturing. Eager replay revives it (mtp_capturing_ is false).
+    if (!mtp_capturing_) win_kick();
+    mtp_gr_read("mtp.layers.0.attn_hyper_connection", d_x);
+    mtp_qsa(d_x, d_y);
+    mtp_gr_write("mtp.layers.0.attn_hyper_connection", d_y);
+    mtp_gr_read("mtp.layers.0.mlp_hyper_connection", d_x);
+    mtp_moe(d_x, d_y);
+    mtp_gr_write("mtp.layers.0.mlp_hyper_connection", d_y);
+    mtp_gr_read("mtp.hyper_connection_mixer", d_x);
+    WView lm = dlm_on ? w_dlm : wview(ckpt.at("lm_head.weight"));
+    // 子词表草稿头（QDV1 文件）：只算选中行的 logits，argmax 后经 k_dv_map
+    // 映回全局 id。采样路径（host_logits / argmax_out=false）需要完整分布，
+    // 不走子表。mtp_host_logits_ keeps the old !host_logits gating so the
+    // launched sequence stays byte-identical to the pre-WP5-3 mtp_step.
+    const bool dvl = n_dv > 0 && !mtp_host_logits_ && argmax_out;
+    const int dvn = (!dvl && draft_vocab > 0 && !mtp_host_logits_)
+                        ? std::min(draft_vocab, g_cfg.vocab)
+                        : 0;
+    if (dv_sample && n_dv > 0 && !mtp_host_logits_ && !argmax_out)
+      gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
+    else if (dvl)
+      gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
+    else if (dvn)  // q4cp scales sit behind a codes region sized by lm.rows; nrows
+      gemv(lm, d_x, d_logits, 0, (uint64_t)dvn);  // keeps that base intact
+    else
+      gemv(lm, d_x, d_logits);
+    if (argmax_out && !mtp_host_logits_) {
+      if (dvl) {
+        argmax_rows(d_logits, n_dv, 1, d_amx_cand, amx_dst, g_str);
+        k_dv_map<<<1, 1, 0, g_str>>>(d_dv_ids, amx_dst);  // 子表下标 -> 全局 id
+      } else {
+        argmax_rows(d_logits, dvn ? dvn : g_cfg.vocab, 1, d_amx_cand, amx_dst,
+                    g_str);
+      }
+    }
+  }
+
+  // Capture mode (ti, mi) into a reusable single-step graph. Kernels do not
+  // execute while capturing; on success the caller launches the just-built
+  // executable this round. Any capture/instantiate error marks the slot -1
+  // and the caller permanently falls back to Eager.
+  bool mtp_graph_capture(int ti, int mi, const float* tap, bool argmax_out,
+                         bool dv_sample) {
+    hipStream_t cap = nullptr;
+    if (hipStreamCreate(&cap) != hipSuccess) {
+      mtp_g_state_[ti][mi] = -1;
+      (void)hipGetLastError();
+      return false;
+    }
+    bool ok = true;
+    hipGraph_t gr = nullptr;
+    hipStream_t save = g_str;
+    g_str = cap;
+    g_kprof_mute = true;  // keep hipEventRecord out of the captured graph
+    mtp_capturing_ = true;
+    xf16_src = nullptr;
+    if (hipStreamBeginCapture(cap, hipStreamCaptureModeGlobal) != hipSuccess) {
+      ok = false;
+    } else {
+      mtp_step_body(tap, argmax_out, dv_sample, d_argmax);
+      if (hipStreamEndCapture(cap, &gr) != hipSuccess || !gr) ok = false;
+    }
+    if (ok) {
+      hipGraphExec_t ex = nullptr;
+      const bool iok =
+          hipGraphInstantiate(&ex, gr, nullptr, nullptr, 0) == hipSuccess && ex;
+      if (gr) (void)hipGraphDestroy(gr);
+      if (iok) {
+        mtp_g_exec_[ti][mi] = ex;
+        mtp_g_state_[ti][mi] = 1;
+        fprintf(stderr, "mtp graph captured (tap=%s, mode=%d)\n",
+                ti ? "d_mR" : "d_R", mi);
+      } else {
+        if (ex) (void)hipGraphExecDestroy(ex);
+        mtp_g_state_[ti][mi] = -1;
+        ok = false;
+      }
+    } else {
+      if (gr) (void)hipGraphDestroy(gr);
+      mtp_g_state_[ti][mi] = -1;
+    }
+    g_str = save;
+    g_kprof_mute = false;
+    mtp_capturing_ = false;
+    xf16_src = nullptr;
+    // capture-phase eager boundary writes landed on cap; order the restore
+    (void)hipStreamSynchronize(cap);
+    vb_forget_stream(cap);
+    (void)hipStreamDestroy(cap);
+    if (!ok) {
+      (void)hipGetLastError();  // clear any capture/instantiate error
+      return false;
+    }
+    return true;
+  }
+
   // One full MTP draft step: appends (tap, tok) at mtp_pos. Greedy callers get
   // the argmax; sampling callers request the full logits instead.
   // d_tok_in: read the input token from this device pointer instead of the
   // host `tok`. d_amx_out: write argmax here on-device and skip the D2H.
+  // WP5-3: when a cached mtp_g_exec_[ti][mi] is ready the identical kernel
+  // sequence replays as one hipGraphLaunch; otherwise mtp_step_body plus the
+  // original host_logits / !d_amx_out readback keeps Eager byte-identical.
   int mtp_step(const float* tap, int tok,
                std::vector<float>* host_logits = nullptr,
                bool argmax_out = true, const int* d_tok_in = nullptr,
@@ -10664,46 +10811,36 @@ struct GpuModel {
       iset.v[iset.n++] = tok;
     }
     k_set_i32<<<1, 32, 0, g_str>>>(iset);
-    mtp_input_1(tap);
-    win_kick();
-    mtp_gr_read("mtp.layers.0.attn_hyper_connection", d_x);
-    mtp_qsa(d_x, d_y);
-    mtp_gr_write("mtp.layers.0.attn_hyper_connection", d_y);
-    mtp_gr_read("mtp.layers.0.mlp_hyper_connection", d_x);
-    mtp_moe(d_x, d_y);
-    mtp_gr_write("mtp.layers.0.mlp_hyper_connection", d_y);
-    mtp_gr_read("mtp.hyper_connection_mixer", d_x);
-    WView lm = dlm_on ? w_dlm : wview(ckpt.at("lm_head.weight"));
-    // 子词表草稿头（QDV1 文件）：只算选中行的 logits，argmax 后经 k_dv_map
-    // 映回全局 id。采样路径（host_logits / argmax_out=false）需要完整分布，
-    // 不走子表。
-    const bool dvl = n_dv > 0 && !host_logits && argmax_out;
-    const int dvn =
-        (!dvl && draft_vocab > 0 && !host_logits) ? std::min(draft_vocab, g_cfg.vocab)
-                                                  : 0;
-    if (dv_sample && n_dv > 0 && !host_logits && !argmax_out)
-      gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
-    else if (dvl)
-      gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
-    else if (dvn)  // q4cp scales sit behind a codes region sized by lm.rows; nrows
-      gemv(lm, d_x, d_logits, 0, (uint64_t)dvn);  // keeps that base intact
-    else
-      gemv(lm, d_x, d_logits);
+    mtp_host_logits_ = host_logits != nullptr;
     int id = -1;
+    if (mtp_graph_ok(tap, host_logits)) {
+      const int ti = (tap == d_mR) ? 1 : 0;
+      const int mi = argmax_out ? 0 : ((dv_sample && n_dv > 0) ? 2 : 1);
+      // First call per (tap, mode) stays Eager and warms the lazy norm/rope/
+      // descriptor caches; the second captures, every later call replays.
+      if (mtp_g_state_[ti][mi] == 0 && mtp_g_warm_[ti][mi]++ >= 1)
+        mtp_graph_capture(ti, mi, tap, argmax_out, dv_sample);
+      if (mtp_g_state_[ti][mi] == 1) {
+        CK(hipGraphLaunch(mtp_g_exec_[ti][mi], g_str));
+        xf16_src = nullptr;
+        if (argmax_out) {
+          if (d_amx_out && d_amx_out != d_argmax)
+            CK(hipMemcpyAsync(d_amx_out, d_argmax, 4, hipMemcpyDeviceToDevice,
+                              g_str));
+          else if (!d_amx_out)
+            CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
+        }
+        mtp_pos++;
+        return id;
+      }
+    }
+    mtp_step_body(tap, argmax_out, dv_sample, d_amx_out ? d_amx_out : d_argmax);
     if (host_logits) {
       host_logits->resize(g_cfg.vocab);
       CK(hipMemcpy(host_logits->data(), d_logits, (size_t)g_cfg.vocab * 4,
                    hipMemcpyDeviceToHost));
-    } else if (argmax_out) {
-      int* dst = d_amx_out ? d_amx_out : d_argmax;
-      if (dvl) {
-        argmax_rows(d_logits, n_dv, 1, d_amx_cand, dst, g_str);
-        k_dv_map<<<1, 1, 0, g_str>>>(d_dv_ids, dst);  // 子表下标 -> 全局 id
-      } else {
-        argmax_rows(d_logits, dvn ? dvn : g_cfg.vocab, 1, d_amx_cand, dst,
-                    g_str);
-      }
-      if (!d_amx_out) CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
+    } else if (argmax_out && !d_amx_out) {
+      CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
     }
     mtp_pos++;
     return id;
