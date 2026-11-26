@@ -1,5 +1,9 @@
 // parts/49_rckpt.inc — RAM checkpoint tier for KV/state reuse.
 //
+// Imported by the engine TU (parts/40_model.inc includes it first): pure-CPU
+// retention/cadence decision helpers shared with tools/ unit tests.
+#include "../prefill_resume_policy.h"
+//
 // llama.cpp-style PARTIAL_ONLY checkpoints: only the non-rollbackable
 // recurrent (GDN) state is stored. The QSA KV/indexer caches are addressed
 // by absolute position and stay valid while the checkpoint's tokens remain
@@ -121,6 +125,9 @@ struct Ck {
   int pos = 0, ringpos = 0;
   PinBuf s, convst, ring, iraw;  // pinned host copies, ~118 MB total
   std::vector<int> pages;  // A3: pinned KV pages for rows [0, pos) (paged only)
+  bool prot = false;       // B2: the single protected long-prefix/retry point.
+                           // Survives LRU churn first; KV-pool pressure may
+                           // still evict it as the last resort.
   bool mtp_ok = false;     // B0: MTP state below is valid (lockstep at save)
   int mtp_pos = 0;
   PinBuf mR, miraw;  // d_R (h_{pos-1}), d_miraw
@@ -146,25 +153,70 @@ static const size_t g_min_tokens = [] {
   const char* v = getenv("QWENOX_RCKPT_MIN");
   return v ? (size_t)atol(v) : 4096;
 }();
+// B2: a checkpoint covering at least this many tokens is a long-prefix/retry
+// candidate and claims the single protected slot (long threshold, default
+// 65536). QWENOX_RCKPT_RESUME_MIN, matching the cadence default.
+static const size_t g_long_min = [] {
+  const char* v = getenv("QWENOX_RCKPT_RESUME_MIN");
+  return v ? (size_t)std::max<long long>(0, atoll(v)) : 65536;
+}();
 static std::deque<Ck> g_list;  // front = oldest
 static GpuModel* g_m = nullptr;  // set on the first save
 static bool g_pin = false;       // A3: checkpoints own their KV pages
 
 static void release(Ck& ck) {
   if (g_m && !ck.pages.empty()) g_m->kv_unpin(ck.pages);
+  if (ck.prot)
+    fprintf(stderr, "[rckpt] released protected %zu-token checkpoint (%zu pages)\n",
+            ck.toks.size(), ck.pages.size());
   ck.pages.clear();
 }
-static void drop_front() {
-  release(g_list.front());
-  g_list.pop_front();
+// Drop the entry at `i` (releases its pinned KV pages, then erases).
+static void release_drop_at(size_t i) {
+  release(g_list[i]);
+  g_list.erase(g_list.begin() + (long)i);
+}
+// prot flags as a dense char array for the pure-CPU policy helpers.
+static std::vector<char> prot_flags() {
+  std::vector<char> v(g_list.size(), 0);
+  for (size_t i = 0; i < g_list.size(); i++) v[i] = (char)(g_list[i].prot ? 1 : 0);
+  return v;
+}
+// Shrink below g_cap: LRU normal checkpoints first; the protected long-prefix
+// point is a last resort only (it cannot normally exceed the cap on its own).
+static void shrink_cap() {
+  while (g_list.size() > g_cap) {
+    const std::vector<char> prot = prot_flags();
+    bool fb = false;
+    const size_t i = qwenox::resume_policy::evict_lru_index(prot.data(),
+                                                            prot.size(), &fb);
+    if (i == (size_t)-1) break;  // empty (only reachable when g_cap == 0)
+    fprintf(stderr,
+            "[rckpt] cap evicted %s%zu-token checkpoint (total %zu/%zu)\n",
+            g_list[i].prot ? "protected " : "", g_list[i].toks.size(),
+            g_list.size(), g_cap);
+    release_drop_at(i);
+  }
 }
 // Pool pressure (called from GpuModel::kv_reserve / kv_cow): drop the LRU
 // checkpoint. Its GDN state goes too — a checkpoint without KV is useless.
+// LRU normal points go first; only under real pressure does the protected
+// long-prefix point fall back, and even then as the last resort, with the
+// eviction reason logged.
 static bool evict_one(GpuModel&) {
   if (g_list.empty()) return false;
-  fprintf(stderr, "[kvpage] rckpt evicted (%zu tokens, %zu pages) for pool space\n",
-          g_list.front().toks.size(), g_list.front().pages.size());
-  drop_front();
+  const std::vector<char> prot = prot_flags();
+  bool fb = false;
+  const size_t i = qwenox::resume_policy::evict_lru_index(prot.data(),
+                                                          prot.size(), &fb);
+  if (i == (size_t)-1) return false;
+  fprintf(stderr,
+          "[kvpage] rckpt evicted (%zu tokens, %zu pages) for pool space%s\n",
+          g_list[i].toks.size(), g_list[i].pages.size(),
+          g_list[i].prot
+              ? " — protected long-prefix checkpoint (last resort)"
+              : " — LRU normal checkpoint first");
+  release_drop_at(i);
   return true;
 }
 
@@ -183,6 +235,40 @@ static bool prefix_of(const std::vector<int>& t,
   for (size_t i = 0; i < t.size(); i++)
     if (full[i] != t[i]) return false;
   return true;
+}
+static bool prefix_of(const std::vector<int>& t,
+                      const std::vector<int>& full) {
+  if (t.size() > full.size()) return false;
+  for (size_t i = 0; i < t.size(); i++)
+    if (full[i] != t[i]) return false;
+  return true;
+}
+
+// Publish only after capture succeeded. This also runs for a deduplicated
+// checkpoint: a former full-prompt save may now be a retry prefix of a longer
+// request and must acquire the same retention priority as a newly captured one.
+static void retain_and_push(Ck&& ck, bool retry) {
+  if (retry) {
+    const std::vector<char> prot = prot_flags();
+    bool old_prefix = false;
+    for (size_t i = 0; i < g_list.size(); ++i)
+      if (g_list[i].prot) {
+        old_prefix = g_list[i].toks.size() < ck.toks.size() &&
+                     prefix_of(g_list[i].toks, ck.toks);
+        break;
+      }
+    const qwenox::resume_policy::ProtectAction act =
+        qwenox::resume_policy::protect_slot(prot.data(), prot.size(),
+                                           g_long_min, ck.toks.size(), old_prefix);
+    if (act.drop >= 0) release_drop_at((size_t)act.drop);
+    if (act.demote >= 0) g_list[(size_t)act.demote].prot = false;
+    ck.prot = act.protect_new;
+    if (ck.prot)
+      fprintf(stderr, "[rckpt] protected %zu-token long-prefix checkpoint\n",
+              ck.toks.size());
+  }
+  g_list.push_back(std::move(ck));
+  shrink_cap();
 }
 
 bool enabled() { return g_on; }
@@ -225,9 +311,18 @@ void prune(const std::vector<int64_t>& chist) {
 }
 
 // `mtp`: the caller ingested the MTP layer in lockstep with this prefix.
+// `retry`: this checkpoint is a retry point for its own request — strictly
+// shorter than the request's full prompt, so a same-length retry can match it
+// (rckpt::match requires a strict prefix). Only retry points may claim the
+// single protected long-prefix slot: the final full-prompt checkpoint (== the
+// prompt length) cannot be matched by a same-length retry, and must not evict
+// the last usable boundary (B2 requirement 3). Input cut saves default to
+// true. Prompt-end and decode-time saves pass false: they may be prefixes of
+// a future turn, but cannot resume an exact retry of the current input.
 // Returns true when a checkpoint for exactly these tokens is cached after
 // the call (stored now, or already present).
-bool save(GpuModel& m, const std::vector<int>& toks, bool mtp = false) {
+bool save(GpuModel& m, const std::vector<int>& toks, bool mtp = false,
+          bool retry = true) {
   if (!g_on || toks.size() < g_min_tokens || toks.size() != (size_t)m.pos)
     return false;
   crashdiag::note("rckpt save %zu tokens (mtp %d)", toks.size(), (int)mtp);
@@ -245,13 +340,11 @@ bool save(GpuModel& m, const std::vector<int>& toks, bool mtp = false) {
       if (it->mtp_ok || !mtp_ok) {  // same state already cached: bump LRU
         Ck mv = std::move(*it);
         g_list.erase(it);
-        g_list.push_back(std::move(mv));
+        retain_and_push(std::move(mv), retry);
         return true;
       }
-      // The cached copy lacks MTP state and its pinned pages hold stale MTP
-      // rows: replace it with a fresh checkpoint.
-      release(*it);
-      g_list.erase(it);
+      // Capture the MTP-capable replacement before releasing the old copy.
+      // Allocation/copy failure must leave the previously published point usable.
       break;
     }
   Ck ck;
@@ -267,6 +360,7 @@ bool save(GpuModel& m, const std::vector<int>& toks, bool mtp = false) {
     ck.mtp_ok = d2h(ck.mR, m.d_R, (size_t)g_cfg.branches * g_cfg.d);
     if (ck.mtp_ok && m.d_miraw) ck.mtp_ok = d2h(ck.miraw, m.d_miraw, 4 * 128);
     ck.mtp_pos = m.mtp_pos;
+    if (!ck.mtp_ok) return false;
   }
   if (m.mrope_active_ && has_image_tok(ck.toks.data(), ck.toks.size())) {
     ck.mrope = true;
@@ -291,8 +385,21 @@ bool save(GpuModel& m, const std::vector<int>& toks, bool mtp = false) {
   }
   prune(m.chist);
   if (g_pin) ck.pages = m.kv_pin(m.pos);
-  g_list.push_back(std::move(ck));
-  while (g_list.size() > g_cap) drop_front();
+  for (auto it = g_list.begin(); it != g_list.end(); ++it)
+    if (it->toks == toks) {
+      ck.prot = it->prot;
+      release(*it);
+      g_list.erase(it);
+      break;
+    }
+  // B2: a long-prefix retry point (>= g_long_min tokens) claims the single
+  // protected slot. An older protected point that is a strict prefix of it is
+  // superseded and dropped (its pages released); a different-prefix protected
+  // point is demoted to a normal checkpoint (kept, LRU-evictable). Short
+  // checkpoints never touch the slot, so interleaved roughly-45K requests
+  // cannot evict a protected long point. Non-retry checkpoints (a full-prompt
+  // save at the prompt length) skip the slot entirely.
+  retain_and_push(std::move(ck), retry);
   return true;
 }
 

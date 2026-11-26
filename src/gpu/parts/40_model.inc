@@ -1,4 +1,5 @@
 #include "../penalty_state.h"
+#include "../prefill_resume_policy.h"  // B2: pure-CPU resume/cadence/retain policy
 
 // Concurrent serve (QWENOX_PARALLEL > 1): thrown by kv_reserve / kv_cow when the
 // shared KV pool cannot back this sequence's rows (the later request loses),
@@ -15,6 +16,30 @@ struct KvOverflow : std::runtime_error {
 // 那边的取消仍走 emit/cancel 标志的回合边界回滚。
 struct ReqCancelled : std::runtime_error {
   using std::runtime_error::runtime_error;
+};
+
+// B2: request-stack prefill checkpoint callback. Owned by the serving request
+// (host, parts/51_host_cfg.inc), passed to prefill_batch by pointer, and never
+// shared between slots — a shared mutable GpuModel callback would let one
+// request's cadence leak into another's. The engine consults it at complete
+// prefill chunk boundaries and arranges a lockstep MTP state (mtp_pos ==
+// pos-1) before save_at runs; the host owns cadence, builds the exact prefix
+// from its prompt and publishes the rckpt, replacing the old point only when
+// the save actually succeeds. last_published is written by the host and read
+// by the engine's late-cancel fallback log.
+struct PrefillResumeHook {
+  // Polled at a complete chunk boundary ending at absolute `pos`.
+  // `last_chunk` = this chunk ends at the prompt end. `cancel` = the request's
+  // cancellation flag is set right now. Return true to publish [0, pos).
+  bool (*want)(void* ctx, int pos, bool last_chunk, bool cancel) = nullptr;
+  // Engine guarantees a consistent state (MTP lockstep when the MTP layer is
+  // on: mtp_pos == pos-1, d_R == h_{pos-1}) and calls this to publish the
+  // exact prefix [0, pos). Runs on the GPU-owning worker, so rckpt access is
+  // serialized like every other rckpt:: call.
+  void (*save_at)(void* ctx, int pos) = nullptr;
+  void* ctx = nullptr;
+  size_t last_published = 0;  // host-maintained, for diagnostics
+  bool active = true;         // engine skips the hook when false
 };
 
 #ifdef _WIN32
@@ -9125,7 +9150,8 @@ struct GpuModel {
   }
 
   int prefill_batch(const std::vector<int>& tokens, int base = 0, bool final = true,
-                    bool quiet = false, const std::atomic<bool>* cancel = nullptr) {
+                    bool quiet = false, const std::atomic<bool>* cancel = nullptr,
+                    PrefillResumeHook* resume = nullptr) {
     int N = (int)tokens.size();
     int id = -1;
     for (int off = 0; off < N;) {
@@ -9169,34 +9195,92 @@ struct GpuModel {
       // DFlash2: build the draft context K/V for this chunk's (last <= 2048)
       // positions before the next chunk overwrites the tap ring.
       if (df2.on && df2.cap_mode == 1) df2_inject_chunk(base + off, n);
+      // B2: request-stack resume hook, polled at every complete chunk
+      // boundary after the chunk's GDN/KV state is final but before the next
+      // chunk overwrites its tap rows in d_mtap. The host owns cadence and
+      // cancellation; the engine only arranges a lockstep MTP state when a
+      // save is actually wanted, so the normal prefill shape is unchanged.
+      const int c0 = base + off;
+      const int pos_now = c0 + n;
+      const bool last_chunk = c0 + n >= base + N;
+      bool just_saved = false;  // this boundary already published as a resume point
+      const bool want_save =
+          resume && resume->active && resume->want && resume->save_at &&
+          resume->want(resume->ctx, pos_now, last_chunk,
+                       cancel && cancel->load(std::memory_order_relaxed));
       if (mtp_tap_capture) {
         // Ingest this chunk's taps (chunk-local rows in d_mtap) into the MTP
         // layer before the next chunk overwrites them. MTP position i takes
         // token i+1, so the very last prompt row is left to the spec loop.
-        int c0 = base + off;
         int count = std::min(n, base + N - 1 - c0);
         if (count > 0) {
+          // A save-worthy mid chunk ingests all but its final MTP row, the
+          // checkpoint is published at pos with mtp_pos == pos-1 (lockstep,
+          // d_R == h_{pos-1}), then the final row is appended so the live MTP
+          // stream stays contiguous for the next chunk. A final chunk already
+          // leaves lockstep and needs no append. Never save an inconsistent
+          // (mid-chunk, mtp_pos == pos) state.
+          const qwenox::resume_policy::MtpTimetable tt =
+              qwenox::resume_policy::mtp_save_timetable(want_save, count,
+                                                        last_chunk);
+          const int pre = want_save ? tt.before : count;
           std::vector<int> shifted(tokens.begin() + off + 1,
-                                   tokens.begin() + off + 1 + count);
+                                   tokens.begin() + off + 1 + pre);
           std::chrono::steady_clock::time_point mt0;
           if (prof) {
             CK(hipStreamSynchronize(g_str));
             mt0 = std::chrono::steady_clock::now();
           }
-          mtp_ingest_b(d_mtap, shifted, count, c0);
+          mtp_ingest_b(d_mtap, shifted, pre, c0);
           if (prof) {
             CK(hipStreamSynchronize(g_str));
-            fprintf(stderr, "prof-mtp: P=%d ingest=%.1fms\n", count,
+            fprintf(stderr, "prof-mtp: P=%d ingest=%.1fms\n", pre,
                     std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - mt0).count());
           }
+          if (want_save) {
+            just_saved = true;
+            resume->save_at(resume->ctx, pos_now);  // mtp_pos == pos-1 now
+            if (tt.append) {
+              // Append row pos-1 (tap d_mtap[n-1] = h_{pos-1}, token at pos)
+              // so the layer stays contiguous before the next chunk's ingest.
+              std::vector<int> nxtrow{tokens[(size_t)off + n]};
+              mtp_ingest_b(d_mtap + (size_t)(n - 1) * 10240, nxtrow, 1,
+                           pos_now - 1);
+            }
+          }
+        } else if (want_save) {
+          // 1-token final tail: no MTP row belongs to it, already lockstep.
+          just_saved = true;
+          resume->save_at(resume->ctx, pos_now);
         }
+      } else if (want_save) {
+        // Serial prefill has no MTP state: any complete boundary is fine.
+        just_saved = true;
+        resume->save_at(resume->ctx, pos_now);
       }
       off += n;
       // 客户端已断连/取消：不再为已断开的请求预填剩余分段（长 prompt 可能还有
       // 几万 token）。段间取消延迟 ≤ 一个分段；抛点状态语义同 yield_point。
-      if (cancel && cancel->load(std::memory_order_relaxed))
+      if (cancel && cancel->load(std::memory_order_relaxed)) {
+        // Late cancel (arrived after this chunk's ingest): salvage only a
+        // consistent boundary — serial always, MTP only when lockstep. A
+        // mid-chunk MTP state (mtp_pos == pos) is never saved as-is; the catch
+        // keeps the last published resume checkpoint (or the previous one).
+        // `just_saved` means the cadence already published this exact complete
+        // boundary (with a correct lockstep state) before the cancel check, so
+        // there is nothing to salvage now.
+        if (!just_saved && resume && resume->active && resume->save_at &&
+            qwenox::resume_policy::cancel_saveable(mtp_tap_capture, mtp_pos,
+                                                   pos_now))
+          resume->save_at(resume->ctx, pos_now);
+        else if (!just_saved && resume && resume->active && mtp_tap_capture)
+          fprintf(stderr,
+                  "%s resume: cancel after MTP ingest at %d (mtp_pos %d != "
+                  "pos-1), keeping last published rckpt (%zu tokens)\n",
+                  log_ts(), pos_now, mtp_pos, resume->last_published);
         throw ReqCancelled("prefill aborted: client gone");
+      }
       // Concurrent serve: prompt prefill hands the GPU over between chunks
       // (only persistent slot state is live here; spec verify never yields).
       if (prog_total > 0 && off < N) yield_point();

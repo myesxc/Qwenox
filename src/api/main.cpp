@@ -63,6 +63,7 @@
 #include "reqlog.h"
 #include "reqstat.h"
 #include "reqstat_read.h"
+#include "responses_tools.h"
 #include "snap_cuts.h"
 #include "tokenizer.h"
 #include "toolparse.h"
@@ -2064,6 +2065,35 @@ ToolSetup parse_tool_setup(const json& body) {
     return result;
 }
 
+// /v1/responses-only tool path. Codex sends ChatGPT-backend-private
+// namespace/custom tool declarations on the Responses wire; the request-local
+// map flattens them to the backend's canonical function tools and restores
+// the wire namespace/name (or the freeform custom input) on the output items.
+// Chat/Anthropic keep parse_tool_setup() untouched.
+struct ResponsesToolContext {
+    responses_tools::ToolMap map;
+    json canonical_tools = json::array();
+    toolparse::ToolChoice choice;
+};
+
+ResponsesToolContext parse_responses_tools(const json& body) {
+    ResponsesToolContext result;
+    std::string error;
+    const json* raw_tools = body.contains("tools") ? &body["tools"] : nullptr;
+    if (!result.map.build(raw_tools, &result.canonical_tools, &error))
+        http::fail(400, error);
+    const json* raw_choice = body.contains("tool_choice") ? &body["tool_choice"] : nullptr;
+    const bool has_choice = raw_choice != nullptr;
+    json normalized_choice;
+    if (has_choice &&
+        !result.map.normalize_tool_choice(raw_choice, &normalized_choice, &error))
+        http::fail(400, error);
+    if (!toolparse::parse_tool_choice(has_choice ? &normalized_choice : nullptr,
+                                      result.canonical_tools, &result.choice, &error))
+        http::fail(400, error);
+    return result;
+}
+
 // A request with no callable tools (none declared, or tool_choice "none") has
 // no use for <tool_call> / </tool_call>, yet the model sometimes opens a call
 // anyway: an agent's title request, told to return only {"title":...},
@@ -2132,7 +2162,8 @@ std::string responses_text_content(const json& content, const char* field) {
     return text;
 }
 
-json normalize_responses_input(const json& body) {
+json normalize_responses_input(const json& body,
+                               const responses_tools::ToolMap& tools_ctx) {
     if (!body.contains("input") || body["input"].is_null())
         http::fail(400, "input is required");
 
@@ -2181,32 +2212,16 @@ json normalize_responses_input(const json& body) {
         }
         if (type == "function_call" || type == "custom_tool_call") {
             // custom_tool_call is the freeform twin (Codex replays it for
-            // gpt-5-style "custom" tools): same routing, but the payload is a
-            // raw string under "input". Wrap it as {"input": ...} because the
-            // tool_calls normalization accepts only object arguments.
-            const bool custom = type == "custom_tool_call";
-            const json* call_id = nullptr;
-            if (item.contains("call_id")) call_id = &item["call_id"];
-            else if (item.contains("id")) call_id = &item["id"];
-            if (call_id == nullptr || !call_id->is_string() ||
-                call_id->get_ref<const std::string&>().empty())
-                http::fail(400, type + " items require a string call_id");
-            if (!item.contains("name") || !item["name"].is_string() ||
-                item["name"].get_ref<const std::string&>().empty())
-                http::fail(400, type + " items require a string name");
-            json arguments = json("{}");
-            if (custom) {
-                if (item.contains("input") && !item["input"].is_null()) {
-                    if (!item["input"].is_string())
-                        http::fail(400, "custom_tool_call items require a string input");
-                    arguments = json{{"input", item["input"]}};
-                }
-            } else if (item.contains("arguments")) {
-                arguments = item["arguments"];
-            }
-            json call = {{"id", *call_id},
-                         {"type", "function"},
-                         {"function", {{"name", item["name"]}, {"arguments", arguments}}}};
+            // gpt-5-style "custom" tools): the payload is a raw string under
+            // "input", which the helper wraps as {"input": ...} because the
+            // tool_calls normalization accepts only object arguments. The
+            // request-local map also qualifies namespaced function_call
+            // history so a replayed turn keeps its own namespace and never
+            // collides with same-named tools in another namespace.
+            json call;
+            std::string call_error;
+            if (!tools_ctx.item_to_chat_call(item, &call, &call_error))
+                http::fail(400, call_error);
             if (!has_pending_reasoning && !ordinary.empty() && ordinary.back().is_object() &&
                 ordinary.back().contains("role") && ordinary.back()["role"] == "assistant") {
                 if (!ordinary.back().contains("tool_calls"))
@@ -4051,7 +4066,8 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     json mutable_body = parse_body(q);
     apply_overrides(&mutable_body, Api::Responses, r);
     const json& body = mutable_body;
-    json messages = normalize_responses_input(body);
+    ResponsesToolContext rtctx = parse_responses_tools(body);
+    json messages = normalize_responses_input(body, rtctx.map);
     std::vector<vision::Frame> frames;
     std::string vision_error;
     if (!vision::prepare_messages(messages, &frames, &vision_error))
@@ -4061,7 +4077,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     require_optional_boolean(body, "enable_thinking");
     require_optional_boolean(body, "preserve_thinking");
 
-    ToolSetup tool_setup = parse_tool_setup(body);
+    ToolSetup tool_setup{rtctx.canonical_tools, rtctx.choice};
     chat_template::Options opts;
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
@@ -4147,15 +4163,43 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
                     {"role", "assistant"},
                     {"content", json::array({output_part(text)})}};
     };
-    auto function_item = [](const std::string& item_id, const std::string& call_id,
-                            const std::string& status, const std::string& name,
-                            const std::string& arguments) {
-        return json{{"id", item_id},
-                    {"type", "function_call"},
-                    {"status", status},
-                    {"call_id", call_id},
-                    {"name", name},
-                    {"arguments", arguments}};
+    // Restore a backend call to the Codex wire shape: a flattened
+    // namespace child gets its `namespace`+`name` split back, and a freeform
+    // custom tool becomes a `custom_tool_call` item whose `input` is the raw
+    // string extracted out of the assembled arguments (never a JSON shell).
+    auto tool_call_item = [&](const std::string& item_id, const std::string& call_id,
+                              const std::string& status, const std::string& name,
+                              const std::string& arguments) {
+        const responses_tools::Origin* origin = rtctx.map.find(name);
+        if (origin != nullptr && origin->custom()) {
+            std::string input;
+            if (status == "completed") {
+                std::string err;
+                if (!responses_tools::extract_custom_input(arguments, &input, &err))
+                    http::fail(500, "custom tool call produced invalid arguments: " + err,
+                               "server_error", "invalid_custom_tool_call");
+            }
+            json item = {{"id", item_id},
+                         {"type", "custom_tool_call"},
+                         {"status", status},
+                         {"call_id", call_id},
+                         {"name", origin->name},
+                         {"input", input}};
+            if (!origin->namespace_name.empty())
+                item["namespace"] = origin->namespace_name;
+            return std::pair<json, std::string>{std::move(item), std::move(input)};
+        }
+        json item = {{"id", item_id},
+                     {"type", "function_call"},
+                     {"status", status},
+                     {"call_id", call_id},
+                     {"name", name},
+                     {"arguments", arguments}};
+        if (origin != nullptr && !origin->namespace_name.empty()) {
+            item["namespace"] = origin->namespace_name;
+            item["name"] = origin->name;
+        }
+        return std::pair<json, std::string>{std::move(item), {}};
     };
     auto reasoning_item = [](const std::string& item_id, const std::string& text) {
         // "content" rides along so a store:false client that replays output
@@ -4235,8 +4279,8 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
                                           parser.content()));
         }
         for (const auto& call : parser.calls()) {
-            output.push_back(function_item(make_id("fc_"), call.id, "completed",
-                                           call.name, call.arguments));
+            output.push_back(tool_call_item(make_id("fc_"), call.id, "completed",
+                                            call.name, call.arguments).first);
         }
         json response = response_object(incomplete ? "incomplete" : "completed", output, &o);
         r->body = json_py::dumps(response, /*spaced=*/false);
@@ -4246,6 +4290,8 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     r->sse = true;
     long long sequence = 0;
     bool created_sent = false;
+    bool response_terminal = false;
+    auto last_event = std::chrono::steady_clock::now();
     int next_output_index = 0;
     json output_slots = json::array();
     auto put_output = [&](int index, json item) {
@@ -4258,7 +4304,12 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
         e["type"] = type;
         e["sequence_number"] = sequence++;
         for (auto it = fields.begin(); it != fields.end(); ++it) e[it.key()] = it.value();
-        return send_frame(st, e);
+        if (!send_frame(st, e)) return false;
+        last_event = std::chrono::steady_clock::now();
+        response_terminal = std::strcmp(type, "response.completed") == 0 ||
+                            std::strcmp(type, "response.incomplete") == 0 ||
+                            std::strcmp(type, "response.failed") == 0;
+        return true;
     };
     auto ensure_created = [&]() {
         if (created_sent) return true;
@@ -4406,35 +4457,60 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
                 if (!finish_message() || !ensure_created()) return false;
                 call.open = true;
                 call.output_index = next_output_index++;
-                call.item_id = make_id("fc_");
                 call.call_id = parsed.id;
                 call.name = parsed.name;
-                json item = function_item(call.item_id, call.call_id, "in_progress",
-                                          call.name, "");
+                const responses_tools::Origin* so = rtctx.map.find(call.name);
+                const bool custom = so != nullptr && so->custom();
+                call.item_id = custom ? ("ctc_" + call.call_id) : make_id("fc_");
+                const json item = tool_call_item(call.item_id, call.call_id, "in_progress",
+                                                 call.name, "").first;
                 if (!event("response.output_item.added",
                            json{{"output_index", call.output_index}, {"item", item}}))
                     return false;
             } else if (parsed.type == toolparse::EventType::ArgumentsDelta) {
                 call.arguments += parsed.data;
-                if (!event("response.function_call_arguments.delta",
+                // Custom freeform parameters are buffered until CallEnd: the
+                // raw input string is rebuilt from the final arguments JSON
+                // instead of streaming a byte-by-byte JSON shell.
+                const responses_tools::Origin* so = rtctx.map.find(call.name);
+                if (!(so != nullptr && so->custom()) &&
+                    !event("response.function_call_arguments.delta",
                            json{{"item_id", call.item_id},
                                 {"output_index", call.output_index},
                                 {"delta", parsed.data}}))
                     return false;
             } else if (parsed.type == toolparse::EventType::CallEnd) {
                 call.arguments = parsed.data;
-                if (!event("response.function_call_arguments.done",
-                           json{{"item_id", call.item_id},
-                                {"output_index", call.output_index},
-                                {"arguments", call.arguments},
-                                {"name", call.name}}))
-                    return false;
-                json item = function_item(call.item_id, call.call_id, "completed",
-                                          call.name, call.arguments);
+                const responses_tools::Origin* so = rtctx.map.find(call.name);
+                const bool custom = so != nullptr && so->custom();
+                auto restored = tool_call_item(call.item_id, call.call_id, "completed",
+                                               call.name, call.arguments);
+                if (custom) {
+                    if (!event("response.custom_tool_call_input.delta",
+                               json{{"item_id", call.item_id},
+                                    {"output_index", call.output_index},
+                                    {"delta", restored.second}}))
+                        return false;
+                    if (!event("response.custom_tool_call_input.done",
+                               json{{"item_id", call.item_id},
+                                    {"output_index", call.output_index},
+                                    {"input", restored.second}}))
+                        return false;
+                } else {
+                    json done = {{"item_id", call.item_id},
+                                 {"output_index", call.output_index},
+                                 {"arguments", call.arguments},
+                                 {"name", restored.first["name"]}};
+                    if (restored.first.contains("namespace"))
+                        done["namespace"] = restored.first["namespace"];
+                    if (!event("response.function_call_arguments.done", done))
+                        return false;
+                }
                 if (!event("response.output_item.done",
-                           json{{"output_index", call.output_index}, {"item", item}}))
+                           json{{"output_index", call.output_index},
+                                {"item", restored.first}}))
                     return false;
-                put_output(call.output_index, std::move(item));
+                put_output(call.output_index, std::move(restored.first));
                 call.open = false;
             }
         }
@@ -4448,9 +4524,32 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     if (!dispatch_tool_events(parser.feed(tool_setup.choice.parser_prefix(tool_format)))) return;
     auto on_wait = [&]() {
         if (st->disconnected()) return false;
-        // No response item exists until generation starts, so use a standard
-        // SSE comment as a protocol-neutral keep-alive during queue/prefill.
-        return st->send_raw(": keep-alive\n\n");
+        if (response_terminal) return true;
+        const bool first_wait = !created_sent;
+        if (!ensure_created()) return false;
+        // Codex waits for parsed SSE events: comments do not reset its idle
+        // timeout. This callback runs on the generation/read loop (including
+        // queue waits); it has no independent timer and does not extend the
+        // engine's fixed first-token/read deadlines.
+        if (!first_wait && std::chrono::steady_clock::now() - last_event <
+                               std::chrono::seconds(15))
+            return true;
+        json pending = output_slots;
+        auto put_pending = [&](int index, json item) {
+            while (pending.size() <= static_cast<size_t>(index)) pending.push_back(nullptr);
+            pending[index] = std::move(item);
+        };
+        if (message.open)
+            put_pending(message.output_index, message_item(message.id, "in_progress", message.content));
+        if (reasoning.open)
+            put_pending(reasoning.output_index, reasoning_item(reasoning.id, reasoning.text));
+        for (const auto& call : call_states)
+            if (call.open)
+                put_pending(call.output_index,
+                            tool_call_item(call.item_id, call.call_id, "in_progress",
+                                           call.name, call.arguments).first);
+        return event("response.in_progress",
+                     json{{"response", response_object("in_progress", pending, nullptr)}});
     };
     try {
         GenOutcome o = run_generation_guarded(
@@ -4482,8 +4581,8 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
         // Flush calls still open at end of stream as per-item "incomplete".
         for (CallState& call : call_states) {
             if (!call.open) continue;
-            json item = function_item(call.item_id, call.call_id, "incomplete",
-                                      call.name, call.arguments);
+            json item = tool_call_item(call.item_id, call.call_id, "incomplete",
+                                       call.name, call.arguments).first;
             if (!event("response.output_item.done",
                        json{{"output_index", call.output_index}, {"item", item}}))
                 return;

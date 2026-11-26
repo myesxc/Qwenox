@@ -3561,6 +3561,24 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       owns_cut = false;
     }
   };
+  // B2: mid-prefill resume checkpoints. The request-stack hook lives inside
+  // the try below (only the last published length is needed by the cancel
+  // catch, which keeps published checkpoints while reclaiming the live slot).
+  // QWENOX_PREFILL_RESUME=1 (default on when the rckpt tier is enabled),
+  // step = every 65536 tokens of new progress, ms = every 60000 ms.
+  static const bool resume_on = [] {
+    const char* e = getenv("QWENOX_PREFILL_RESUME");
+    return rckpt::enabled() && (!e || atoi(e) != 0);
+  }();
+  static const qwenox::resume_policy::ResumeCadence::Cfg resume_cfg = [] {
+    qwenox::resume_policy::ResumeCadence::Cfg c;
+    const char* step = getenv("QWENOX_PREFILL_RESUME_STEP");
+    if (step && *step) c.step = (size_t)std::max<long long>(0, atoll(step));
+    const char* ms = getenv("QWENOX_PREFILL_RESUME_MS");
+    if (ms && *ms) c.ms = (std::uint64_t)std::max<long long>(0, atoll(ms));
+    return c;
+  }();
+  size_t resume_last_published = 0;
   try {
     // KV reuse: longest common prefix of live state and this prompt.
     // Continue only when hist is a STRICT prefix (mcp == hist.size() and
@@ -3842,6 +3860,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // of the turn together with the final state, where only the pages no
     // cached file holds yet are written (content-addressed, shared).
     std::vector<size_t> cuts;
+    std::vector<size_t> protected_cuts{g.snap, g.snap2};
     if (!kvs.dir.empty() || rckpt::enabled()) {
       // Prefill starts here. A full recompute starts at 0 while mcp still
       // holds the lcp with the stale live tokens; that must not drop the
@@ -3854,11 +3873,36 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
         if (cc > base && cc < g.ids.size() && cc >= kvs.min_tokens)
           cuts.push_back(cc);
       if (g.mrope_grids.empty())
-        if (size_t cc = fork_cut(g.ids, sl.fork_lcp, base, kvs.min_tokens, (long long)g.req))
+        if (size_t cc = fork_cut(g.ids, sl.fork_lcp, base, kvs.min_tokens, (long long)g.req)) {
           cuts.push_back(cc);
+          protected_cuts.push_back(cc);
+        }
     }
     std::sort(cuts.begin(), cuts.end());
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    // Evaluation candidate: coalesce only expendable SNAPS boundaries.
+    // Off by default, text requests only. SNAP/SNAP2, fork cuts and the last cut survive;
+    // removed boundaries lose their RAM/SSD checkpoints. Changing prefill
+    // segmentation may change floating point results, so GPU A/B is required.
+    static const size_t cut_min_span = [] {
+      const char* e = getenv("QWENOX_CUT_MIN_SPAN");
+      if (!e || !*e) return (size_t)0;
+      size_t n = 0;
+      for (; *e; ++e) {
+        if (*e < '0' || *e > '9') return (size_t)0;
+        const size_t digit = (size_t)(*e - '0');
+        if (n > (~(size_t)0 - digit) / 10) return (size_t)0;
+        n = n * 10 + digit;
+      }
+      return n;
+    }();
+    if (cut_min_span && g.mrope_grids.empty()) {
+      const size_t before = cuts.size();
+      cuts = qwenox::cut_policy::filter(cuts, cont ? mcp : 0, cut_min_span, protected_cuts);
+      if (cuts.size() != before)
+        fprintf(stderr, "%s cut: req %lld coalesced %zu -> %zu points (min span %zu)\n",
+                log_ts(), (long long)g.req, before, cuts.size(), cut_min_span);
+    }
     if (!cont) hist.clear();
     size_t done_upto = cont ? mcp : 0;
     // QWENOX_VIZ: token log for the VIZ verb; positions < done_upto keep
@@ -3882,6 +3926,70 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // speculative one would report the previous request's acceptance
     m.live_spec_rounds = m.live_spec_commits = m.live_spec_proposed = 0;
     std::vector<kvsnap::Pending> pend;  // SSD captures, committed at turn end
+    // B2: request-stack resume hook for this request (never shared across
+    // slots). The host owns cadence and cancellation; the engine arranges a
+    // lockstep MTP state at each save boundary, and the host publishes the
+    // exact prefix g.ids[0,pos) as an rckpt only when the save succeeds, then
+    // advances the cadence. On cancel the catch below reclaims the live slot
+    // but published checkpoints stay, so a retry resumes from the last point.
+    struct ResumeCtx {
+      qwenox::resume_policy::ResumeCadence cadence;
+      const std::vector<int>* ids = nullptr;
+      GpuModel* m = nullptr;
+      bool mtp = false;
+      long long req = 0;
+      size_t published = 0;
+      size_t* published_out = nullptr;
+      size_t* rh_published = nullptr;  // live value for the engine's log
+      static std::uint64_t now_ms() {
+        using namespace std::chrono;
+        return (std::uint64_t)duration_cast<milliseconds>(
+                   steady_clock::now().time_since_epoch()).count();
+      }
+    } rctx;
+    rctx.ids = &g.ids;
+    rctx.m = &m;
+    rctx.mtp = use_spec || chain_mtp;
+    rctx.req = (long long)g.req;
+    rctx.cadence = qwenox::resume_policy::ResumeCadence(resume_cfg);
+    rctx.cadence.arm(done_upto, ResumeCtx::now_ms());
+    PrefillResumeHook rh;
+    rh.active = resume_on;
+    rh.ctx = &rctx;
+    rh.last_published = 0;
+    rctx.rh_published = &rh.last_published;
+    rctx.published_out = &resume_last_published;
+    rh.want = [](void* p, int pos, bool last_chunk, bool cancel) -> bool {
+      ResumeCtx& rc = *(ResumeCtx*)p;
+      (void)last_chunk;
+      if (cancel) return true;  // cancel: save the latest complete boundary
+      return rc.cadence.should_save((size_t)pos, ResumeCtx::now_ms());
+    };
+    rh.save_at = [](void* p, int pos) {
+      ResumeCtx& rc = *(ResumeCtx*)p;
+      if (pos < 1) return;
+      const std::vector<int> prefix(rc.ids->begin(),
+                                    rc.ids->begin() + (size_t)pos);
+      // Only a checkpoint strictly shorter than this request's full prompt is
+      // a retry point for a same-length retry (rckpt::match needs a strict
+      // prefix) and may own the protected slot; the full-prompt boundary is
+      // still stored (reusable by a longer prompt) but never protected.
+      const bool retry = (size_t)pos < rc.ids->size();
+      const bool ok = rckpt::save(*rc.m, prefix, rc.mtp, retry);
+      if (ok) {
+        rc.cadence.on_saved((size_t)pos, ResumeCtx::now_ms());
+        rc.published = (size_t)pos;
+        if (rc.published_out) *rc.published_out = (size_t)pos;
+        if (rc.rh_published) *rc.rh_published = (size_t)pos;
+        fprintf(stderr, "%s resume: req %lld published %d-token resume rckpt\n",
+                log_ts(), rc.req, pos);
+      } else {
+        fprintf(stderr,
+                "%s resume: req %lld failed to publish %d-token resume rckpt "
+                "(kept last %zu)\n",
+                log_ts(), rc.req, pos, rc.published);
+      }
+    };
     // Only prompt ingest passes its request's cancellation flag. Keep it on
     // the call stack across GPU handoffs; another slot must not overwrite it.
     // Speculative verify uses the default nullptr: round-local state is live
@@ -3908,7 +4016,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     }
     for (size_t cc : cuts) {
       std::vector<int> seg(g.ids.begin() + done_upto, g.ids.begin() + cc);
-      cur = m.prefill_batch(seg, (int)done_upto, true, false, &cancel);
+      cur = m.prefill_batch(seg, (int)done_upto, true, false, &cancel, &rh);
       cut_lap("seg-prefill");
       hist.assign(g.ids.begin(), g.ids.begin() + cc);
       // The segment leaves MTP position cc-1 pending (mtp_pos == pos-1,
@@ -3932,7 +4040,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       m.cut_abs = (int)inpass_cc;
       m.cut_hit = m.cut_mtp_hit = false;
     }
-    cur = m.prefill_batch(seg, (int)done_upto, true, false, &cancel);
+    cur = m.prefill_batch(seg, (int)done_upto, true, false, &cancel, &rh);
     cut_lap("last-prefill");
     if (inpass_cc) {
       const bool mtp_cut = (use_spec || chain_mtp) && m.cut_mtp_hit;
@@ -3972,7 +4080,11 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // Phase 1: snapshot only at end-of-turn. This removes the first-token
     // stall while the full asynchronous capture path is being designed.
     // prompt-end RAM checkpoint (cheap, deduped)
-    rckpt::save(m, hist, use_spec || chain_mtp);
+    // Full-prompt checkpoint: == the prompt length, so a same-length retry
+    // cannot match it (rckpt::match requires strict prefix). Store it for
+    // longer prompts, but never let it claim the protected retry slot or evict
+    // the last usable mid-prefill boundary (retry = false).
+    rckpt::save(m, hist, use_spec || chain_mtp, false);
     auto d0 = std::chrono::steady_clock::now();
     int ngen = 0;
     bool dead = false;
@@ -4071,7 +4183,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     };
     auto ckpt_pause = [&](bool mtp_ok) -> bool {
       hist.assign(m.chist.begin(), m.chist.end());
-      if (rckpt::save(m, hist, mtp_ok && mtp_live)) {
+      if (rckpt::save(m, hist, mtp_ok && mtp_live, false)) {
         fprintf(stderr, "%s ckpt: saved %zu tokens (before token %d, req %lld)\n",
                 log_ts(), hist.size(), pause_tok, (long long)g.req);
         note_pause(hist.size(), pause_tok);
@@ -4278,7 +4390,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
           // Serial decode advances one token at a time: checkpoint right
           // after a ckpt token (mtp is stale on this path).
           if (!ckpt_toks.empty() && ckpt_toks.count(fed) &&
-              rckpt::save(m, hist, false)) {
+              rckpt::save(m, hist, false, false)) {
             fprintf(stderr, "%s ckpt: saved %zu tokens (after token %d, req %lld)\n",
                     log_ts(), hist.size(), fed, (long long)g.req);
             note_pause(hist.size(), fed);
@@ -4415,6 +4527,14 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // 已写入的分段 KV 属槽位持久状态，直接 reset 回收（同 KvOverflow 注释的语义）。
     fprintf(stderr, "%s serve: req %lld %s\n", log_ts(), (long long)g.req,
             e.what());
+    // B2: published resume checkpoints stay (a retry re-matches and resumes
+    // from the latest), only the live slot state is reclaimed below.
+    if (resume_on)
+      fprintf(stderr,
+              "%s resume: req %lld cancelled mid-prefill; retry resumes from "
+              "published rckpt (%zu tokens%s)\n",
+              log_ts(), (long long)g.req, resume_last_published,
+              resume_last_published ? "" : ", none published yet");
     m.prog_total = 0;
     m.pf_end = 0;
     clear_cut();
