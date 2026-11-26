@@ -9274,7 +9274,16 @@ struct GpuModel {
         // now, completions collected in ple_join -- no threads. Same rows, same
         // staging bytes as the threaded pump below. QWENOX_PLE_INLINE=0: off.
         static const bool ple_inline = !env_zero("QWENOX_PLE_INLINE");
-        if (ple_inline && (size_t)P * 16 <= PleWin::DEPTH) {
+        // Guard against two-flight AB-BA deadlock: when another flight (e.g.
+        // chunk N+1) is active, its pump-0 worker thread needs PLE_PUMP.run_mu;
+        // taking inline_io for a small N+2 tail (1..32 tokens) would hold
+        // run_mu on the main thread until chunk N+2's ple_join while chunk N+1's
+        // ple_join blocks waiting on pump-0 worker. Fall through to the normal
+        // worker-pool path whenever the sibling flight is live.
+        const PleFlight& sibling = (&fl == &ple_fls[0]) ? ple_fls[1] : ple_fls[0];
+        const bool sibling_live =
+            sibling.valid || sibling.inline_io || !sibling.pool.empty();
+        if (ple_inline && !sibling_live && (size_t)P * 16 <= PleWin::DEPTH) {
           fl.addrs.resize((size_t)P * 16);
           for (int t = 0; t < P; t++)
             for (int h = 0; h < 16; h++) {
