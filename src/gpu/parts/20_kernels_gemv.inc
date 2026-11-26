@@ -1169,6 +1169,84 @@ __global__ void k_gdn_verify_ro(const float* qkv, const float* g48, const float*
                                 float* S, float* out, int P, int stride) {
   gdn_verify_body<true, false>(blockIdx.x, qkv, g48, b48, S, out, P, stride);
 }
+// WP4-3: fused spec verify + gated norm (P <= 9), one 512-thread block per v-head h.
+// Phase 1 runs the exact register-resident recurrence of k_gdn_verify_ro across
+// all P rows with ZERO intra-loop __syncthreads(), stashing yv into sm_yv[9][128]
+// (4.5 KiB LDS, full occupancy). Phase 2 after ONE single __syncthreads() assigns
+// warp r (r = 0..P-1) to row r, running the exact k_gdn_gatednorm_b<true> wave32
+// reduction + sigmoid(z) + bf16 store for all P rows in parallel (100% 0-ULP).
+__global__ void __launch_bounds__(512) k_gdn_verify_ro_gn(
+    const float* __restrict__ qkv, const float* __restrict__ g48,
+    const float* __restrict__ b48, const float* __restrict__ S,
+    const float* __restrict__ zb, const float* __restrict__ gnw,
+    uint16_t* __restrict__ xbf16b, int P, int stride, float eps) {
+  if (P < 1 || P > 9) return;
+  const int h = blockIdx.x;
+  const int lane = threadIdx.x % warpSize;
+  const int warp = threadIdx.x / warpSize;
+  const int i = warp * (warpSize / 4) + (lane >> 2);
+  const int jc = lane & 3, j0 = jc * 32, jb = lane & ~3;
+  const float* const kb = qkv + 2048;
+  const float* const vb = qkv + 4096;
+  const float* const Sh = S + (size_t)h * 128 * 128;
+  float state[32];
+#pragma unroll
+  for (int j = 0; j < 32; ++j) state[j] = Sh[(j0 + j) * 128 + i];
+  __shared__ float sm_yv[9][128];
+  for (int row = 0; row < P; ++row) {
+    const float* k = kb + (size_t)row * stride + (h / 3) * 128;
+    const float value = vb[(size_t)row * stride + h * 128 + i];
+    const float alpha = expf(g48[(size_t)row * 48 + h]);
+    const float beta = b48[(size_t)row * 48 + h];
+    float kv = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+      state[j] *= alpha;
+      kv += state[j] * k[j0 + j];
+    }
+    const float kv0 = __shfl_sync(~0ull, kv, jb + 0);
+    const float kv1 = __shfl_sync(~0ull, kv, jb + 1);
+    const float kv2 = __shfl_sync(~0ull, kv, jb + 2);
+    const float kv3 = __shfl_sync(~0ull, kv, jb + 3);
+    const float delta = (value - (kv0 + kv1 + kv2 + kv3)) * beta;
+    const float* q = qkv + (size_t)row * stride + (h / 3) * 128;
+    float result = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+      state[j] += k[j0 + j] * delta;
+      result += state[j] * q[j0 + j];
+    }
+    const float r0 = __shfl_sync(~0ull, result, jb + 0);
+    const float r1 = __shfl_sync(~0ull, result, jb + 1);
+    const float r2 = __shfl_sync(~0ull, result, jb + 2);
+    const float r3 = __shfl_sync(~0ull, result, jb + 3);
+    if (jc == 0) sm_yv[row][i] = r0 + r1 + r2 + r3;
+  }
+  __syncthreads();
+  if (warp < P) {
+    const float v0 = sm_yv[warp][lane], v1 = sm_yv[warp][lane + 32],
+                v2 = sm_yv[warp][lane + 64], v3 = sm_yv[warp][lane + 96];
+    float q0 = v0 * v0, q1 = v1 * v1, q2 = v2 * v2, q3 = v3 * v3;
+    asm volatile("" : "+v"(q0), "+v"(q1), "+v"(q2), "+v"(q3));
+    float s64 = q0 + q2;
+    float s96 = q1 + q3;
+    float s = s64 + s96;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(~0ull, s, off);
+    s = __shfl_sync(~0ull, s, 0);
+    const float inv = rsqrtf(s / 128 + eps);
+    const float* zh = zb + (size_t)warp * 6144 + h * 128;
+    const float o0 = v0 * inv * gnw[lane] / (1.f + expf(-zh[lane]));
+    const float o1 = v1 * inv * gnw[lane + 32] / (1.f + expf(-zh[lane + 32]));
+    const float o2 = v2 * inv * gnw[lane + 64] / (1.f + expf(-zh[lane + 64]));
+    const float o3 = v3 * inv * gnw[lane + 96] / (1.f + expf(-zh[lane + 96]));
+    uint16_t* bp = xbf16b + ((size_t)warp * 48 + h) * 128;
+    bp[lane] = f2bf(o0);
+    bp[lane + 32] = f2bf(o1);
+    bp[lane + 64] = f2bf(o2);
+    bp[lane + 96] = f2bf(o3);
+  }
+}
 // Per-row replay inputs of a spec verify round, layout per (row, GDN layer):
 // [k 2048 | v 6144 | g 48 | beta 48] floats (post conv/l2norm, post gates).
 constexpr int kGdnRowF = 8288;

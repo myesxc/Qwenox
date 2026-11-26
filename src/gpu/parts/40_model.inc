@@ -5563,6 +5563,10 @@ struct GpuModel {
       static const bool gdn_prep_fuse = !env_zero("QWENOX_GDN_PREP_FUSE");
       const bool fused_vprep = gdn_prep_fuse && cl2 && usnap && cutr == 0 &&
                                P >= 1 && P <= kGdnPrepFuseMaxP && vgl != l;
+      // WP4-3: 融合 spec-verify + gatednorm 为一个 k_gdn_verify_ro_gn 发射。
+      // QWENOX_GDN_VERIFY_GN=0 100% 回退原双核。vgl == l（vgd_g 触发层）时
+      // 需读 convb 的中间 gs（k_gdn_verify_ro 的行输出），同样不融合。
+      static const bool gdn_vgn = !env_zero("QWENOX_GDN_VERIFY_GN");
       int64_t tot = (int64_t)P * 10240 / 4;  // 4 channels per thread (float4)
       if (fused_vprep) {
         gdn_verify_prep_launch(
@@ -5625,12 +5629,26 @@ struct GpuModel {
       // leaves S at the round start; gdn_commit(d+1) replays the committed
       // rows through the same recurrence body (gdn_rec_body) once the
       // acceptance is known -- rollback and full accept alike.
+      bool fused_vgn = false;  // WP4-3: set when the combined verify+norm ran
       if (usnap && P <= 65) {
         if (!fused_vprep)  // 融合路径已由 gdn_verify_prep_launch 收集 replay 输入
           k_gdn_rowsave<<<P, 256, 0, g_str>>>(
               convb, g48b, beta48b, d_grow + ((size_t)vrow0 * ngdn + gi) * kGdnRowF,
               (size_t)ngdn * kGdnRowF, P);
-        k_gdn_verify_ro<<<48, 512, 0, g_str>>>(convb, g48b, beta48b, S, convb, P, 10240);
+        if (gdn_vgn && P <= 9 && vgl != l) {
+          // zb/gnw 已在上方就绪（proj_in_b / caller）；NPU 挂起的 z 必须在本
+          // 核读 zb 前收尾（npu_z_pend_finish 幂等，L5725 的调用随后变 no-op）。
+#ifdef QWENOX_NPU
+          npu_z_pend_finish(l, P, xb, zb);
+#endif
+          k_gdn_verify_ro_gn<<<48, 512, 0, g_str>>>(
+              convb, g48b, beta48b, S, zb, gnw, xbf16b, P, 10240,
+              g_cfg.norm_eps);
+          fused_vgn = true;
+        } else {
+          k_gdn_verify_ro<<<48, 512, 0, g_str>>>(
+              convb, g48b, beta48b, S, convb, P, 10240);
+        }
       } else if (ung && !ngram_legacy_gdn && P <= 65) {
         k_gdn_verify<<<48, 512, 0, g_str>>>(
             convb, g48b, beta48b, S, convb, P, 10240);
@@ -5725,9 +5743,10 @@ struct GpuModel {
       npu_z_pend_finish(l, P, xb, zb);  // M3：conv+scan 已盖过 NPU，收尾 z
 #endif
       KP_SUB("gdn:norm");
-      k_gdn_gatednorm_b<true><<<dim3(48, (P + 31) / 32), 128, 0, g_str>>>(
-          convb + 4096, zb, gnw, nullptr, g_cfg.norm_eps, 10240, 6144,
-          xbf16b, P);
+      if (!fused_vgn)  // WP4-3: 已由 k_gdn_verify_ro_gn 一并输出 bf16
+        k_gdn_gatednorm_b<true><<<dim3(48, (P + 31) / 32), 128, 0, g_str>>>(
+            convb + 4096, zb, gnw, nullptr, g_cfg.norm_eps, 10240, 6144,
+            xbf16b, P);
       KP_SUB_END();
       vgd_g("gs", convb, (size_t)P * 10240 * 4);
       // d_xbf16b rows are 48*128 = 6144 bf16 (gatednorm writes (t*48+h)*128).
