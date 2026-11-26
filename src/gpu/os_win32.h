@@ -12,6 +12,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -30,48 +31,195 @@
 #define MADV_WILLNEED 0
 #endif
 static inline int madvise(void*, size_t, int) { return 0; }
-// 批量异步预取映射冷页（单次系统调用并发下发 16 行 PLE NVMe 缺页，消除 QD=1 串行硬缺页）
+#ifdef QWENOX_PLE_PREFETCH_TEST
+// 仅测试构建编译的计数钩子；生产不定义 QWENOX_PLE_PREFETCH_TEST，零开销
+static unsigned long long qwenox_ple_ws_calls = 0;     // QueryWorkingSetEx 批量调用次数
+static unsigned long long qwenox_ple_pages_checked = 0; // 去重后检查的页数
+static unsigned long long qwenox_ple_cold_pages = 0;   // 判为冷页的总数
+static unsigned long long qwenox_ple_pf_calls = 0;     // PrefetchVirtualMemory 调用次数
+static unsigned long long qwenox_ple_pf_ok = 0;        // PrefetchVirtualMemory 返回 TRUE 次数
+static unsigned long long qwenox_ple_pf_ranges = 0;    // 累计下发的 range 数
+static unsigned long long qwenox_ple_qpc_fallbacks = 0; // 走 legacy QPC 探测的次数
+#endif
+// 批量异步预取映射冷页。默认用 QueryWorkingSetEx 精确过滤出 working set 之外
+// 的整页冷区，再一次性 PrefetchVirtualMemory（消除 QD=1 串行硬缺页）；只有
+// QueryWorkingSetEx 不可用、QWENOX_WIN_PLE_WSEX=0 或 pfn_ws 失败时才回退旧
+// QPC 首行探测（热则整批跳过——即"首行热、尾部冷"漏预取的旧缺陷来源）。
 static inline void os_prefetch_ple(const uint8_t* const* addrs, size_t n, size_t rb) {
   struct Win32VmRange {
     void* VirtualAddress;
     SIZE_T NumberOfBytes;
   };
+  struct Win32WsExInfo {
+    PVOID VirtualAddress;
+    ULONG_PTR Flags;
+  };
+  static_assert(sizeof(Win32WsExInfo) == sizeof(void*) * 2,
+                "Win32WsExInfo ABI mismatch: PVOID+ULONG_PTR != 2 pointers");
   using PfnPrefetchVm = BOOL(WINAPI*)(HANDLE, ULONG_PTR, Win32VmRange*, ULONG);
-  static const PfnPrefetchVm pfn = []() -> PfnPrefetchVm {
+  using PfnQueryWsEx = BOOL(WINAPI*)(HANDLE, PVOID, DWORD);
+
+  struct PleEnv {
+    PfnPrefetchVm pfn;
+    PfnQueryWsEx pfn_ws;
+    bool use_wsex;
+  };
+  // 一次解析并缓存：生产路径只付一次 getenv/GetProcAddress 成本
+  static const PleEnv env = []() -> PleEnv {
     const char* e = getenv("QWENOX_WIN_PLE_PREFETCH");
-    if (e && !strcmp(e, "0")) return nullptr;
+    if (e && !strcmp(e, "0")) return {nullptr, nullptr, false};
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    return k32 ? (PfnPrefetchVm)GetProcAddress(k32, "PrefetchVirtualMemory") : nullptr;
-  }();
-  if (!pfn || !n || !rb) return;
-  // 热页免预取：探测首行首字节，页在 working set（或 standby 软缺页）时
-  // 访问极快（<<100us）——此时 PrefetchVirtualMemory 对常驻页只是空走页表，
-  // 实测反而耗 ~0.3-0.4ms/tok（OPT_ple_pf0 热页快 1.5% 的实证），直接跳过。
-  // 首行硬缺页（Phison ~0.3-1ms）才为其余行并发预取：与旧串行路径同价的
-  // 一次缺页，换掉余下 15 行的串行硬缺页。
-  LARGE_INTEGER pt0, pt1, fr;
-  QueryPerformanceCounter(&pt0);
-  (void)*(const volatile uint8_t*)addrs[0];
-  QueryPerformanceCounter(&pt1);
-  QueryPerformanceFrequency(&fr);
-  if ((double)(pt1.QuadPart - pt0.QuadPart) * 1e6 / (double)fr.QuadPart < 100.0)
-    return;
-  Win32VmRange vr[160];  // 16*P <= 144 rows for P <= 9: whole round in one call
-  ULONG_PTR cnt = 0;
-  for (size_t i = 0; i < n && cnt < 160; i++) {
-    uintptr_t p0 = (uintptr_t)addrs[i] & ~(uintptr_t)4095;
-    uintptr_t p1 = ((uintptr_t)addrs[i] + rb - 1) & ~(uintptr_t)4095;
-    SIZE_T bytes = (SIZE_T)(p1 - p0 + 4096);
-    bool dup = false;
-    for (ULONG_PTR j = 0; j < cnt; j++) {
-      if ((uintptr_t)vr[j].VirtualAddress == p0 && vr[j].NumberOfBytes >= bytes) {
-        dup = true;
-        break;
-      }
+    PfnPrefetchVm pf = k32 ? (PfnPrefetchVm)GetProcAddress(k32, "PrefetchVirtualMemory") : nullptr;
+    PfnQueryWsEx qw = nullptr;
+    if (k32) qw = (PfnQueryWsEx)GetProcAddress(k32, "K32QueryWorkingSetEx");
+    if (!qw) {
+      HMODULE ps = LoadLibraryA("psapi.dll");
+      if (ps) qw = (PfnQueryWsEx)GetProcAddress(ps, "QueryWorkingSetEx");
     }
-    if (!dup) vr[cnt++] = {(void*)p0, bytes};
+    const char* w = getenv("QWENOX_WIN_PLE_WSEX");
+    return {pf, qw, !(w && !strcmp(w, "0"))};
+  }();
+
+  if (!env.pfn || !n || !rb) return;  // QWENOX_WIN_PLE_PREFETCH=0 完全禁用
+
+  static constexpr uintptr_t kPage = 4096;
+  static constexpr size_t kBatch = 512;        // 栈上 chunk：P<=16 -> n<=256 -> <=512 页
+  static constexpr size_t kLegacyRanges = 256; // legacy 回退的栈上 range 上限
+
+  // legacy 路径：首个非空行 QPC 探测 -> 热则整批跳过；冷则对全部非空行建 range 并分块
+  auto legacy_prefetch = [&]() {
+#ifdef QWENOX_PLE_PREFETCH_TEST
+    ++qwenox_ple_qpc_fallbacks;
+#endif
+    const uint8_t* first = nullptr;
+    for (size_t i = 0; i < n; i++) {
+      if (addrs[i]) { first = addrs[i]; break; }
+    }
+    if (!first) return;
+    LARGE_INTEGER pt0, pt1, fr;
+    QueryPerformanceCounter(&pt0);
+    (void)*(const volatile uint8_t*)first;
+    QueryPerformanceCounter(&pt1);
+    QueryPerformanceFrequency(&fr);
+    if ((double)(pt1.QuadPart - pt0.QuadPart) * 1e6 / (double)fr.QuadPart < 100.0)
+      return;
+    Win32VmRange vr[kLegacyRanges];
+    ULONG_PTR cnt = 0;
+    auto flush = [&]() {
+      if (cnt) {
+        BOOL ok = env.pfn(GetCurrentProcess(), cnt, vr, 0);
+#ifdef QWENOX_PLE_PREFETCH_TEST
+        ++qwenox_ple_pf_calls;
+        if (ok) ++qwenox_ple_pf_ok;
+        qwenox_ple_pf_ranges += cnt;
+#else
+        (void)ok;
+#endif
+        cnt = 0;
+      }
+    };
+    for (size_t i = 0; i < n; i++) {
+      if (!addrs[i]) continue;
+      const uintptr_t p0 = (uintptr_t)addrs[i] & ~(kPage - 1);
+      const uintptr_t p1 = ((uintptr_t)addrs[i] + rb - 1) & ~(kPage - 1);
+      const uintptr_t bytes = p1 - p0 + kPage;
+      bool covered = false;
+      for (ULONG_PTR j = 0; j < cnt; j++) {
+        if ((uintptr_t)vr[j].VirtualAddress == p0 && (uintptr_t)vr[j].NumberOfBytes >= bytes) {
+          covered = true;
+          break;
+        }
+      }
+      if (covered) continue;
+      if (cnt && (uintptr_t)vr[cnt - 1].VirtualAddress + (uintptr_t)vr[cnt - 1].NumberOfBytes == p0) {
+        vr[cnt - 1].NumberOfBytes += bytes;
+        continue;
+      }
+      if (cnt == kLegacyRanges) flush();
+      vr[cnt] = {(void*)p0, (SIZE_T)bytes};
+      ++cnt;
+    }
+    flush();
+  };
+
+  if (env.use_wsex && env.pfn_ws) {
+    // QueryWorkingSetEx 精确冷页路径：逐行展开到 4 KiB 页 -> 栈上按 512 页分批
+    // -> 去重排序 -> 查询 -> 只收集冷页并合并相邻 -> 一次 PrefetchVirtualMemory
+    Win32WsExInfo ws[kBatch];
+    Win32VmRange cold[kBatch];
+    HANDLE proc = GetCurrentProcess();
+    size_t i = 0;
+    size_t cnt = 0;
+    bool lost = false;  // pfn_ws 某批失败 -> 整体回退 legacy
+
+    auto flush = [&]() {
+      if (!cnt) return;
+      std::sort(ws, ws + cnt, [](const Win32WsExInfo& a, const Win32WsExInfo& b) {
+        return (uintptr_t)a.VirtualAddress < (uintptr_t)b.VirtualAddress;
+      });
+      size_t uniq = 0;
+      for (size_t k = 0; k < cnt; k++) {
+        if (k == 0 ||
+            (uintptr_t)ws[k].VirtualAddress != (uintptr_t)ws[uniq - 1].VirtualAddress)
+          ws[uniq++] = ws[k];
+      }
+      cnt = uniq;
+      if (!cnt) return;
+#ifdef QWENOX_PLE_PREFETCH_TEST
+      ++qwenox_ple_ws_calls;
+      qwenox_ple_pages_checked += cnt;
+#endif
+      if (!env.pfn_ws(proc, ws, (DWORD)(cnt * sizeof(Win32WsExInfo)))) {
+        lost = true;
+        cnt = 0;
+        return;
+      }
+      size_t cold_cnt = 0;
+      for (size_t k = 0; k < cnt; k++) {
+        if ((ws[k].Flags & 1u) != 0) continue;  // 热页跳过
+#ifdef QWENOX_PLE_PREFETCH_TEST
+        ++qwenox_ple_cold_pages;
+#endif
+        if (cold_cnt &&
+            (uintptr_t)cold[cold_cnt - 1].VirtualAddress + cold[cold_cnt - 1].NumberOfBytes ==
+                (uintptr_t)ws[k].VirtualAddress) {
+          cold[cold_cnt - 1].NumberOfBytes += kPage;  // 相邻冷页合并
+        } else {
+          cold[cold_cnt++] = {ws[k].VirtualAddress, kPage};
+        }
+      }
+      if (cold_cnt) {  // 全热则完全跳过 PrefetchVirtualMemory
+        BOOL ok = env.pfn(proc, cold_cnt, cold, 0);
+#ifdef QWENOX_PLE_PREFETCH_TEST
+        ++qwenox_ple_pf_calls;
+        if (ok) ++qwenox_ple_pf_ok;
+        qwenox_ple_pf_ranges += cold_cnt;
+#else
+        (void)ok;
+#endif
+      }
+      cnt = 0;
+    };
+
+    while (i < n && !lost) {
+      if (!addrs[i]) { ++i; continue; }
+      const uintptr_t p0 = (uintptr_t)addrs[i] & ~(kPage - 1);
+      const uintptr_t pe = ((uintptr_t)addrs[i] + rb - 1) & ~(kPage - 1);
+      uintptr_t page = p0;
+      for (;;) {
+        if (cnt == kBatch) flush();
+        if (lost) break;
+        ws[cnt++] = {(void*)page, 0};
+        if (page == pe) break;
+        page += kPage;
+      }
+      ++i;
+    }
+    if (!lost) flush();
+    if (lost) legacy_prefetch();
+  } else {
+    legacy_prefetch();
   }
-  if (cnt) pfn(GetCurrentProcess(), cnt, vr, 0);
 }
 #define isatty _isatty
 #define mkdir(p, m) _mkdir(p)
