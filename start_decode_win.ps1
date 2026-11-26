@@ -88,12 +88,14 @@ $defaults = [ordered]@{
     HCF_MOE_POST = '1'
     PLE_MAP = '1'
     WIN_PLE_PREFETCH = '1'
+    NGRAM_SNAP = '1'
+    GDN_VERIFY_GN = '1'
 }
 $engineEnvironment = [ordered]@{}
 foreach ($entry in $defaults.GetEnumerator()) {
     $value = Read-Setting $entry.Key $entry.Value
     switch ($entry.Key) {
-        { $_ -in 'DECODE_PF', 'SE_PAR', 'SE_PAR_V', 'PREFILL_RESUME', 'QDV1', 'QDV1_SAMPLE', 'VGRAPH', 'INDEX_POS_FAST', 'GDN_STEP_OLD', 'MOE_I4R_ARITH', 'GDN_PREP_FUSE', 'UNIFIED_GRAPH', 'GDN_STEP_GN', 'QSA_FUSE', 'HCF_MOE_POST', 'PLE_MAP', 'WIN_PLE_PREFETCH' } {
+        { $_ -in 'DECODE_PF', 'SE_PAR', 'SE_PAR_V', 'PREFILL_RESUME', 'QDV1', 'QDV1_SAMPLE', 'VGRAPH', 'INDEX_POS_FAST', 'GDN_STEP_OLD', 'MOE_I4R_ARITH', 'GDN_PREP_FUSE', 'UNIFIED_GRAPH', 'GDN_STEP_GN', 'QSA_FUSE', 'HCF_MOE_POST', 'PLE_MAP', 'WIN_PLE_PREFETCH', 'NGRAM_SNAP', 'GDN_VERIFY_GN' } {
             if ($value -notmatch '^[01]$') { throw ($entry.Key + ' 必须为 0 或 1。') }
         }
         'QDV1_DTYPE' {
