@@ -57,6 +57,17 @@ static int q8_prefill_min_env() {
   const char* e = getenv("QWENOX_Q8_PREFILL_MIN");
   return e ? std::max(1, atoi(e)) : 256;
 }
+static int q8_prefill_ratio_env() {
+  const char* e = getenv("QWENOX_Q8_PREFILL_RATIO");
+  if (!e || !*e) return 72;  // 0 = legacy fixed QWENOX_Q8_PREFILL_MIN only
+  errno = 0;
+  char* end = nullptr;
+  long long v = strtoll(e, &end, 10);
+  if (end == e) return 72;
+  if (errno == ERANGE) return v < 0 ? 0 : INT_MAX;
+  if (v <= 0) return 0;
+  return v > INT_MAX ? INT_MAX : (int)v;
+}
 static size_t kv_format_row_bytes(int format) {
   // Snapshot tags are encodings, not element sizes: 16 distinguishes FP16
   // from the established BF16 tag 2 while retaining the same row size.

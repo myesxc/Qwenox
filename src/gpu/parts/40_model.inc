@@ -612,6 +612,7 @@ struct GpuModel {
   bool q8_prefill_union = q8_prefill_expand && g_index_budget == 512 &&
                           !env_zero("QWENOX_QSA_UNION");
   int q8_prefill_min = q8_prefill_min_env();
+  int q8_prefill_ratio = q8_prefill_ratio_env();
   uint16_t* d_ublk = nullptr;  // [ngroups][QSA_UCAP] 并集块号
   uint16_t* d_umask = nullptr; // [ngroups][QSA_UCAP] 4 query x 4 slot 掩码
   int* d_ucount = nullptr;     // [ngroups] 并集块数（含 pad，4 的倍数）
@@ -1072,6 +1073,8 @@ struct GpuModel {
   std::chrono::steady_clock::time_point prog_snap_last;
   int64_t prog_snap_last_est = 0;
   hipEvent_t prog_ev[64] = {};  // per-layer completion probes (DisableTiming)
+  int prog_chunk_l = -1;        // highest layer recorded in current chunk
+  int64_t prog_max_est = 0;     // monotonic floor for current request
   int live_spec_rounds = 0;
   int live_spec_commits = 0;
   int live_spec_proposed = 0;
@@ -1175,7 +1178,8 @@ struct GpuModel {
   X(img_inj) X(img_hash_) X(d_img_emb) X(img_emb_rows) X(img_emb_cap)         \
   X(mtp_tap_capture) X(spec_snap) X(vsnap_row0_) X(ngram_verify_active)       \
   X(cut_abs) X(cut_r_) X(cut_hit) X(cut_mtp_hit) X(d_mR)                      \
-  X(prog_total) X(prog_base) X(prog_last_est) X(prog_req) X(prog_t0) X(pf_end) \
+  X(prog_total) X(prog_base) X(prog_last_est) X(prog_chunk_l) X(prog_max_est) \
+  X(prog_req) X(prog_t0) X(pf_end) \
   X(prog_last) X(prog_snap_last) X(prog_snap_last_est) X(last_spec_rounds) X(last_spec_commit) X(last_spec_rollbacks) \
   X(last_spec_proposed) X(last_ng_rounds) X(last_ng_proposed)                \
   X(last_ng_accepted) X(live_spec_rounds) X(live_spec_commits)                \
@@ -1549,8 +1553,9 @@ struct GpuModel {
         const size_t rows = ((size_t)maxctx + 3) & ~(size_t)3;
         DALLOC(&d_q8pk, rows * 512 * 2);
         DALLOC(&d_q8pvt, rows * 512 * 2);
-        fprintf(stderr, "kv: Q8 prefill expand K+Vt scratch %.3f GiB, min=%d, union=%d\n",
-                2.0 * rows * 512 * 2 / (1ull << 30), q8_prefill_min, (int)q8_prefill_union);
+        fprintf(stderr, "kv: Q8 prefill expand K+Vt scratch %.3f GiB, min=%d, ratio=%d, union=%d\n",
+                2.0 * rows * 512 * 2 / (1ull << 30), q8_prefill_min, q8_prefill_ratio,
+                (int)q8_prefill_union);
       }
     } else if (qsa_kv_fp32) {
       DALLOC(&d_kc, (size_t)kv_nl * kv_layer_rows * 512 * 4);
@@ -6937,7 +6942,10 @@ struct GpuModel {
         KP_SUB_END();
         // Expand after the canonical Q8 store. Reuse this layer's scratch
         // only for ordinary prefill; verify keeps its row-invariant Q8 math.
-        const bool expand = q8_prefill_expand && P >= q8_prefill_min &&
+        const int q8_eff_min = q8_prefill_ratio > 0
+            ? std::max(q8_prefill_min, int((int64_t(base) + P) / q8_prefill_ratio))
+            : q8_prefill_min;
+        const bool expand = q8_prefill_expand && P >= q8_eff_min &&
                             !vseg && !dvb && !defer_attn && !state_only &&
                             !slot_spec_snap(bs) && !slot_ngram_verify_active(bs);
         if (expand) {
@@ -9199,7 +9207,8 @@ struct GpuModel {
     const double iv = std::chrono::duration<double>(now - prog_last).count();
     if (siv < 0.2 && iv < 1.0) return;
     int done = -1;
-    for (int k = g_cfg.layers - 1; k >= 0; --k)
+    const int max_k = std::min(prog_chunk_l, g_cfg.layers - 1);
+    for (int k = max_k; k >= 0; --k)
       if (prog_ev[k] && hipEventQuery(prog_ev[k]) == hipSuccess) {
         done = k;
         break;
@@ -9207,6 +9216,9 @@ struct GpuModel {
     // done+1 of g_cfg.layers layers finished (L0 counts as one layer).
     double frac = double(done + 1) / g_cfg.layers;
     int64_t est = prog_base + (int64_t)(P * frac);
+    if (est < prog_max_est) est = prog_max_est;
+    if (prog_total > 0 && est > prog_total) est = prog_total;
+    prog_max_est = est;
     double el = std::chrono::duration<double>(now - prog_t0).count();
     if (siv >= 0.2) {
       perfsnap::write_prefill((uint64_t)prog_req, (est - prog_snap_last_est) / siv,
@@ -9231,6 +9243,7 @@ struct GpuModel {
     if (!prog_ev[l])
       CK(hipEventCreateWithFlags(&prog_ev[l], hipEventDisableTiming));
     CK(hipEventRecord(prog_ev[l], g_str));
+    if (l > prog_chunk_l) prog_chunk_l = l;
     prog_print(P);
   }
   // The layer enqueue is fully asynchronous: every probe above fires within
@@ -9238,7 +9251,7 @@ struct GpuModel {
   // final readback. Real progress is therefore reported while WAITING for
   // the graph to drain — poll the last layer's event here at 1 s cadence.
   void prog_wait(int P) {
-    if (!prog_ev[g_cfg.layers - 1]) return;
+    if (prog_chunk_l < g_cfg.layers - 1 || !prog_ev[g_cfg.layers - 1]) return;
     // 1 ms poll (was 20 ms: up to 20 ms of TTFT per served chunk end, i.e. at
     // the snapshot cut and again at the prompt end). prog_print self-limits
     // to its 1 s cadence.
@@ -9768,6 +9781,7 @@ struct GpuModel {
     kv_prepare(base, base + P);  // A2/A3: back (and unshare) rows [base, base+P)
     set_vbase(base);  // P3-A: all base-reading batch kernels this chunk read d_vbase
     cut_begin_chunk(base, P);
+    if (prog_total > 0) prog_chunk_l = -1;  // fresh layer probes for this chunk
     static const bool phase_prof = getenv("QWENOX_PHASE") != nullptr;
     auto phase = [&](const char* tag, std::chrono::steady_clock::time_point& tp) {
       if (!phase_prof) return;

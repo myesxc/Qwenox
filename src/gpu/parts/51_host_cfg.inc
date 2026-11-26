@@ -3915,6 +3915,8 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     m.pf_end = (int)g.ids.size();  // prompt ingest: scheduling sees what is left
     m.prog_base = 0;
     m.prog_last_est = 0;
+    m.prog_chunk_l = -1;
+    m.prog_max_est = 0;
     m.prog_req = g.req;
     m.prog_t0 = m.prog_last = std::chrono::steady_clock::now();
     m.prog_snap_last = m.prog_t0;
