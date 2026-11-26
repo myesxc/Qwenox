@@ -3116,9 +3116,8 @@ struct GpuModel {
         auto* kc = d_kcq + (size_t)qi * kv_layer_rows * 16;
         auto* vc = d_vcq + (size_t)qi * kv_layer_rows * 16;
         k_qsa_prep_p1<3><<<26, 256, 0, g_str>>>(d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw,
-                                                nullptr, nullptr, nullptr, kvpt(), d_pos,
+                                                kc, vc, nullptr, kvpt(), d_pos,
                                                 d_rdelta, g_cfg.norm_eps);
-        k_store_kv_q8<<<4, 128, 0, g_str>>>(d_kb, d_vb, kc, vc, 1, 0, kvpt(), d_pos);
         qsa_attn(kc, vc, kvpt(), d_gs);
       } else if (qsa_kv_fp16) {
         auto* kc = fp16_kc((size_t)qi * kv_layer_rows * 512);
@@ -10326,12 +10325,12 @@ struct GpuModel {
   }
 
   template <typename KVT>
-  void mtp_qsa_attn(const KVT* kc, const KVT* vc) {
+  void mtp_qsa_attn(const KVT* kc, const KVT* vc, const float* gs = nullptr) {
     k_qsa_flash<true, false, KVT, true><<<dim3(QSA_DEC_NSPLIT, 2), 128, 0, g_str>>>(
         d_qs, kc, vc, d_attn, 1, 256, 2, 24, qsa_dense ? nullptr : d_iselected, 0,
         d_mpos, d_pacc, d_pml, 0, kvpt());
     k_qsa_flash_combine<<<dim3(12, 2), 64, 0, g_str>>>(d_pml, d_pacc, d_attn, 12,
-                                                       256, d_mpos);
+                                                       256, d_mpos, gs);
   }
 
   // One QSA attention step for the MTP layer (mirrors qsa()).
@@ -10368,6 +10367,35 @@ struct GpuModel {
     float* qnw = ensure_norm256(buf);
     snprintf(buf, sizeof buf, "%s.k_norm.weight", pfx);
     float* knw = ensure_norm256(buf);
+    static const bool qsa_fuse = !env_zero("QWENOX_QSA_FUSE") && g_cfg.rotary_dim == 64;
+    if (qsa_fuse) {
+      if (qsa_kv_q8) {
+        k_qsa_prep_p1<3><<<26, 256, 0, g_str>>>(d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw,
+                                                d_mkcq, d_mvcq, nullptr, kvpt(), d_mpos,
+                                                d_rdelta, g_cfg.norm_eps);
+        mtp_qsa_attn(d_mkcq, d_mvcq, d_gs);
+      } else if (qsa_kv_fp16) {
+        auto* kc = reinterpret_cast<__half*>(d_mkcb);
+        auto* vc = reinterpret_cast<__half*>(d_mvcb);
+        k_qsa_prep_p1<1><<<26, 256, 0, g_str>>>(d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw,
+                                                kc, vc, nullptr, kvpt(), d_mpos,
+                                                d_rdelta, g_cfg.norm_eps);
+        mtp_qsa_attn(kc, vc, d_gs);
+      } else if (qsa_kv_fp32) {
+        k_qsa_prep_p1<2><<<26, 256, 0, g_str>>>(d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw,
+                                                d_mkcf, d_mvcf, nullptr, kvpt(), d_mpos,
+                                                d_rdelta, g_cfg.norm_eps);
+        mtp_qsa_attn(d_mkcf, d_mvcf, d_gs);
+      } else {
+        k_qsa_prep_p1<0><<<26, 256, 0, g_str>>>(d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw,
+                                                d_mkcb, d_mvcb, nullptr, kvpt(), d_mpos,
+                                                d_rdelta, g_cfg.norm_eps);
+        mtp_qsa_attn(d_mkcb, d_mvcb, d_gs);
+      }
+      snprintf(buf, sizeof buf, "%s.o_proj.weight", pfx);
+      gemv(wview(ckpt.at(buf)), d_attn, y);
+      return;
+    }
     k_qsa_qsplit<<<dim3(24, 1), 256, 0, g_str>>>(d_qg, qnw, d_qs, d_gs, 256,
                                                  g_cfg.norm_eps);
     k_rmsnorm_zc_grouped<<<2, 256, 0, g_str>>>(d_kb, knw, d_kb, 256,
@@ -10412,7 +10440,7 @@ struct GpuModel {
   // stay.
   template <typename KVT>
   void mtp_qsa_attn_slot(int s, const float* q, float* out, const KVT* kc,
-                         const KVT* vc) {
+                         const KVT* vc, const float* gs = nullptr) {
     auto* const mp = slot_d_mpos(s);
     const auto* const pt = kv_paged ? slot_d_ptab(s) : nullptr;
     k_qsa_flash<true, false, KVT, true>
@@ -10420,7 +10448,7 @@ struct GpuModel {
             q, kc, vc, out, 1, 256, 2, 24,
             qsa_dense ? nullptr : d_iselected, 0, mp, d_pacc, d_pml, 0, pt);
     k_qsa_flash_combine<<<dim3(12, 2), 64, 0, g_str>>>(d_pml, d_pacc, out,
-                                                       12, 256, mp);
+                                                       12, 256, mp, gs);
   }
   void mtp_qsa_core_slot(int s, int r) {
     const char* pfx = "mtp.layers.0.self_attn";
@@ -10456,6 +10484,33 @@ struct GpuModel {
     float* qnw = ensure_norm256(buf);
     snprintf(buf, sizeof buf, "%s.k_norm.weight", pfx);
     float* knw = ensure_norm256(buf);
+    static const bool qsa_fuse = !env_zero("QWENOX_QSA_FUSE") && g_cfg.rotary_dim == 64;
+    if (qsa_fuse) {
+      if (qsa_kv_q8) {
+        k_qsa_prep_p1<3><<<26, 256, 0, g_str>>>(qg, qnw, qs, gs, kb, vb, knw,
+                                                d_mkcq, d_mvcq, nullptr, pt, mp,
+                                                rd, g_cfg.norm_eps);
+        mtp_qsa_attn_slot(s, qs, at, d_mkcq, d_mvcq, gs);
+      } else if (qsa_kv_fp16) {
+        auto* kc = reinterpret_cast<__half*>(d_mkcb);
+        auto* vc = reinterpret_cast<__half*>(d_mvcb);
+        k_qsa_prep_p1<1><<<26, 256, 0, g_str>>>(qg, qnw, qs, gs, kb, vb, knw,
+                                                kc, vc, nullptr, pt, mp,
+                                                rd, g_cfg.norm_eps);
+        mtp_qsa_attn_slot(s, qs, at, kc, vc, gs);
+      } else if (qsa_kv_fp32) {
+        k_qsa_prep_p1<2><<<26, 256, 0, g_str>>>(qg, qnw, qs, gs, kb, vb, knw,
+                                                d_mkcf, d_mvcf, nullptr, pt, mp,
+                                                rd, g_cfg.norm_eps);
+        mtp_qsa_attn_slot(s, qs, at, d_mkcf, d_mvcf, gs);
+      } else {
+        k_qsa_prep_p1<0><<<26, 256, 0, g_str>>>(qg, qnw, qs, gs, kb, vb, knw,
+                                                d_mkcb, d_mvcb, nullptr, pt, mp,
+                                                rd, g_cfg.norm_eps);
+        mtp_qsa_attn_slot(s, qs, at, d_mkcb, d_mvcb, gs);
+      }
+      return;
+    }
     k_qsa_qsplit<<<dim3(24, 1), 256, 0, g_str>>>(qg, qnw, qs, gs, 256,
                                                  g_cfg.norm_eps);
     k_rmsnorm_zc_grouped<<<2, 256, 0, g_str>>>(kb, knw, kb, 256,

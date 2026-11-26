@@ -2880,7 +2880,7 @@ __global__ __launch_bounds__(1024) void k_ple_tail(
 // --- Fused P=1 QSA prepare: qsplit + knorm + 2x rope + KV append (26x256) ---
 // Blocks 0..23: Q head h (zcnorm + gate split + rotary 64).
 // Blocks 24..25: KV head kh = blockIdx.x - 24 (zcnorm + rotary 64 + KV store).
-// KvMode: 0 = bf16, 1 = fp16, 2 = fp32, 3 = no store (caller runs k_store_kv_q8).
+// KvMode: 0 = bf16, 1 = fp16, 2 = fp32, 3 = q8g32 (KvQ8Block* kc, vc).
 template <int KvMode>
 __global__ __launch_bounds__(256) void k_qsa_prep_p1(
     const float* __restrict__ qg, const float* __restrict__ qnw,
@@ -2964,6 +2964,27 @@ __global__ __launch_bounds__(256) void k_qsa_prep_p1(
     const size_t off = (size_t)kv_row(ptab, pos) * 512 + idx;
     ((float*)kc)[off] = kf;
     ((float*)vc)[off] = vb[idx];
+  } else if constexpr (KvMode == 3) {
+    const int lane = t & 31, group = kh * 8 + (t >> 5);
+    const float a = kf, b_val = vb[idx];
+    float ak = fabsf(a), av = fabsf(b_val);
+#pragma unroll
+    for (int d = 16; d; d >>= 1) {
+      ak = fmaxf(ak, __shfl_xor_sync(~0ull, ak, d));
+      av = fmaxf(av, __shfl_xor_sync(~0ull, av, d));
+    }
+    const __half sk = __float2half_rn(ak == 0 ? 0.f : fmaxf(ak / 127.f, 0x1p-24f));
+    const __half sv = __float2half_rn(av == 0 ? 0.f : fmaxf(av / 127.f, 0x1p-24f));
+    const float dk = __half2float(sk), dv = __half2float(sv);
+    const int qk = dk == 0 ? 0 : max(-127, min(127, __float2int_rn(a / dk)));
+    const int qv = dv == 0 ? 0 : max(-127, min(127, __float2int_rn(b_val / dv)));
+    const size_t dst = (size_t)kv_row(ptab, pos) * 16 + group;
+    ((KvQ8Block*)kc)[dst].q[lane] = (int8_t)qk;
+    ((KvQ8Block*)vc)[dst].q[lane] = (int8_t)qv;
+    if (lane == 0) {
+      ((KvQ8Block*)kc)[dst].scale = sk;
+      ((KvQ8Block*)vc)[dst].scale = sv;
+    }
   }
 }
 
