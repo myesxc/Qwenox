@@ -56,8 +56,8 @@ if ((Read-Setting 'KV_POOL_TOKENS' '0') -notin @('0', $capacity)) {
 if ($ropeFactor -ne $expectedRopeFactor -or (Read-Setting 'ROPE_ORIGINAL_CTX' '262144') -ne '262144') {
     throw ('这个上下文配置要求 YaRN factor=' + $expectedRopeFactor + ' 和原生上下文 262144，请检查 service.conf。')
 }
-if ($capacity -eq '1048576' -and $prefillChunk -notin @('4096', '8192')) {
-    throw '实测的 1M/Q8 配置要求 4096 或 8192 分段，请检查 service.conf。'
+if ($capacity -eq '1048576' -and $prefillChunk -ne '4096') {
+    throw '实测的 1M/Q8 配置要求 4096 分段，请检查 service.conf。'
 }
 
 $defaults = [ordered]@{
@@ -75,7 +75,7 @@ $defaults = [ordered]@{
     DRAFT_VOCAB_FILE = 'D:/llama/gfx1151-engine/models/qwen38-draft-vocab-qdv1.bin'
     QDV1 = '1'
     QDV1_DTYPE = 'q4'
-    QDV1_SAMPLE = '1'
+    QDV1_SAMPLE = '0'
     VGRAPH = '0'
     INDEX_POS_FAST = '1'
     GDN_STEP_OLD = '0'

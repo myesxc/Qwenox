@@ -13287,11 +13287,11 @@ struct GpuModel {
       // replays the filter chain on <= top_k candidates per row. The dense
       // path remains as fallback (QWENOX_SMS_GPU=0, top_k unset/>64, overflow).
       const bool smg = sms_gpu_active(sampler) && sms_round_shared(sampler);
-      // QDV1 采样起草（QWENOX_QDV1_SAMPLE，默认开启，=0 关闭）：草稿头只算
+      // QDV1 采样起草（QWENOX_QDV1_SAMPLE，默认关闭，=1 启用）：草稿头只算
       // n_dv 子表 logits，GPU top-k 在子表上跑后映射回全局 id。
       // n_dv < top_k 时子表装不下，直接回退全词表路线（sms_topk_rows_dv 早退）。
       const bool dv_sam =
-          smg && n_dv >= sampler.top_k && !env_zero("QWENOX_QDV1_SAMPLE");
+          smg && n_dv >= sampler.top_k && ([] { const char* e = getenv("QWENOX_QDV1_SAMPLE"); return e && e[0] != '\0' && e[0] != '0'; }());
       std::vector<typename Sampler::SDist> q_sd(smg ? g : 0);
       std::vector<char> q_sparse(g, 0);
       float msc_prev = 1.f;
@@ -14001,12 +14001,12 @@ struct GpuModel {
         // mtp_step, a batched step's row of d_logits_b (C7), or nullptr when
         // the serial dense mtp_step already filled q_rows[j]. False = stop
         // drafting after this step (QWENOX_SPEC_CONF), g = j + 1.
-        // QDV1 采样起草（QWENOX_QDV1_SAMPLE，默认开启，=0 关闭）：只跑串行
+        // QDV1 采样起草（QWENOX_QDV1_SAMPLE，默认关闭，=1 启用）：只跑串行
         // 草稿步（src == d_logits 的子表 logits）；C7 合批步已是全词表
         // gemm，src != d_logits 时保持原路线不变。
         // n_dv < top_k 时子表装不下，直接回退全词表路线。
         const bool dv_sam =
-            smg && n_dv >= sampler.top_k && !env_zero("QWENOX_QDV1_SAMPLE");
+            smg && n_dv >= sampler.top_k && ([] { const char* e = getenv("QWENOX_QDV1_SAMPLE"); return e && e[0] != '\0' && e[0] != '0'; }());
         auto draw = [&](int j, const float* src) -> bool {
           bool dense = true;
           bool dv_step = false;  // 本步真实走了 QDV1 子表（sms_prep 校验用）
