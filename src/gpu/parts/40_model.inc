@@ -2320,9 +2320,9 @@ struct GpuModel {
       setup_draft_vocab_gather(lm);
       return;
     }
-    // QWENOX_QDV1_DTYPE：草稿头重打包格式。默认 "q8"（引擎原生 q8g32 双平面
-    // codes+scale，无需 embed_tokens 码本、无 16 次搜索循环，启动构建约 10x
-    // 提速，且草稿精度远高于 q4cp）；显式 "q4"/"q4cp" 走下方旧的 ht+q4cp 路径。
+    // QWENOX_QDV1_DTYPE：草稿头重打包格式。默认紧凑 q4cp（232 MiB，256 GB/s
+    // 带宽更优）；显式设为 "q8"/"q8g32" 时启用高精度 q8g32（439 MiB，独立
+    // hipMalloc）。
     const char* qdtype = getenv("QWENOX_QDV1_DTYPE");
     const bool q8want = qdtype && (!strcmp(qdtype, "q8") || !strcmp(qdtype, "q8g32"));
     if (q8want) {  // opt-in q8g32 (439 MiB); default stays compact q4cp (232 MiB, faster on 256 GB/s bus)
@@ -3727,10 +3727,17 @@ struct GpuModel {
         if (l == g_cfg.layers - 1) vz_publish(1, false);
         const XCodes cgu = xcodes(gu);
         const uint64_t pairs = (uint64_t)k * g_cfg.moe_mid;
-        k_q4cp_gemv_gg<2><<<(unsigned)((pairs + 15) / 16), 512, 0, g_str>>>(
-            cgu.codes, cgu.scales, cgu.cb, d_moe_xr, d_guv, d_topids,
-            (uint64_t)2 * g_cfg.moe_mid, gu.cols, gu.scale_stride, k,
-            0 /*x_stride*/, 16 /*id_stride*/, k);
+        if (gu.dtype == 23 && moe_i4r_arith_on()) {
+          k_q4cp_gemv_gg<2, true><<<(unsigned)((pairs + 15) / 16), 512, 0, g_str>>>(
+              cgu.codes, cgu.scales, cgu.cb, d_moe_xr, d_guv, d_topids,
+              (uint64_t)2 * g_cfg.moe_mid, gu.cols, gu.scale_stride, k,
+              0 /*x_stride*/, 16 /*id_stride*/, k);
+        } else {
+          k_q4cp_gemv_gg<2><<<(unsigned)((pairs + 15) / 16), 512, 0, g_str>>>(
+              cgu.codes, cgu.scales, cgu.cb, d_moe_xr, d_guv, d_topids,
+              (uint64_t)2 * g_cfg.moe_mid, gu.cols, gu.scale_stride, k,
+              0 /*x_stride*/, 16 /*id_stride*/, k);
+        }
         k_i4r_mid<float, false><<<(unsigned)(k + (640 + 255) / 256),
                                   2 * g_cfg.moe_mid / 128 * 32, 0, g_str>>>(
             d_guv, 2 * g_cfg.moe_mid, d_hid, g_cfg.moe_mid, gu.svh, dn.suh,
@@ -8198,7 +8205,7 @@ struct GpuModel {
       // 小批量 verify 分支（GSH=2 i4r down，dn.dtype==23 已在 moe_b_v2 入口校验），
       // down 改走向量分组 k_q4cp_gemv_gdx_h16，partial 写回 d_guvb（k_i4r_mid
       // 之后已空闲），再由 k_moe_gdx_reduce_rot_sg 把 reduce + rot_out + shared
-      // expert 合成一趟。QWENOX_MOE_GDX=0 时 100% 走原路径。
+      // expert 合成一趟。默认关闭（显式 QWENOX_MOE_GDX=1 启用）。
       static const bool moe_gdx_on = [] { const char* e = getenv("QWENOX_MOE_GDX"); return e && e[0] != '\0' && e[0] != '0'; }();
       const bool used_group_x =
           moe_gg_on() && d_gx_exp && P >= 2 && P <= 16 && P * k <= 256;
@@ -11653,23 +11660,30 @@ struct GpuModel {
       if (!d_sm_dv_bvals) DALLOC(&d_sm_dv_bvals, SMS_BIAS_CAP * sizeof(float));
       if (!d_sm_dv_hids) DALLOC(&d_sm_dv_hids, SMS_HIST_CAP * sizeof(int));
       if (!d_sm_dv_hvals) DALLOC(&d_sm_dv_hvals, SMS_HIST_CAP * sizeof(float));
+      const bool use_pin = p_sm_ci && p_sm_cv && sm_nb <= SMS_BIAS_CAP && sm_nh <= SMS_HIST_CAP;
+      const int* ci_ptr = use_pin ? p_sm_ci : h_sm_ci.data();
+      const float* cv_ptr = use_pin ? p_sm_cv : h_sm_cv.data();
+      if (!ci_ptr || !cv_ptr ||
+          (!use_pin && ((int)h_sm_ci.size() < sm_nb + sm_nh ||
+                        (int)h_sm_cv.size() < sm_nb + sm_nh)))
+        return false;
       h_dv_ci.clear();
       h_dv_cv.clear();
       for (int i = 0; i < sm_nb; i++) {
-        const int gid = h_sm_ci[i];
+        const int gid = ci_ptr[i];
         auto it = std::lower_bound(h_dv_ids.begin(), h_dv_ids.end(), gid);
         if (it != h_dv_ids.end() && *it == gid) {
           h_dv_ci.push_back((int)(it - h_dv_ids.begin()));
-          h_dv_cv.push_back(h_sm_cv[i]);
+          h_dv_cv.push_back(cv_ptr[i]);
         }
       }
       dv_nb = (int)h_dv_ci.size();
       for (int i = 0; i < sm_nh; i++) {
-        const int gid = h_sm_ci[sm_nb + i];
+        const int gid = ci_ptr[sm_nb + i];
         auto it = std::lower_bound(h_dv_ids.begin(), h_dv_ids.end(), gid);
         if (it != h_dv_ids.end() && *it == gid) {
           h_dv_ci.push_back((int)(it - h_dv_ids.begin()));
-          h_dv_cv.push_back(h_sm_cv[sm_nb + i]);
+          h_dv_cv.push_back(cv_ptr[sm_nb + i]);
         }
       }
       dv_nh = (int)h_dv_ci.size() - dv_nb;
@@ -13018,7 +13032,7 @@ struct GpuModel {
         // 与其他槽会合验证时每段至多 8 行（prefill_chunk_vseg 的 P≤8 守卫），
         // 总链长封顶 7：一段 9 行会让整批退回逐段串行验证（MarkPC 11-09：
         // C2 每轮 "batched verify refused"，聚合低于单路）。
-        const int jcap = (vseg_active_fn && vseg_active_fn() > 1) ? 7 : 8;
+        const int jcap = std::min((vseg_active_fn && vseg_active_fn() > 1) ? 7 : 8, spec_max_gamma_cap());
         if (joint_on() && g >= 1 && g < jcap && ng_open && want > g) {
           const std::vector<int64_t> ext =
               build_jx_ext(chist, cur, drafts.data(), g, jx_ngram.n);
@@ -13208,7 +13222,7 @@ struct GpuModel {
       // replays the filter chain on <= top_k candidates per row. The dense
       // path remains as fallback (QWENOX_SMS_GPU=0, top_k unset/>64, overflow).
       const bool smg = sms_gpu_active(sampler) && sms_round_shared(sampler);
-      // QDV1 采样起草（QWENOX_QDV1_SAMPLE，默认开，=0 关闭）：草稿头只算
+      // QDV1 采样起草（QWENOX_QDV1_SAMPLE，默认关闭，=1 启用）：草稿头只算
       // n_dv 子表 logits，GPU top-k 在子表上跑后映射回全局 id。
       // n_dv < top_k 时子表装不下，直接回退全词表路线（sms_topk_rows_dv 早退）。
       const bool dv_sam =
@@ -13904,7 +13918,7 @@ struct GpuModel {
         // mtp_step, a batched step's row of d_logits_b (C7), or nullptr when
         // the serial dense mtp_step already filled q_rows[j]. False = stop
         // drafting after this step (QWENOX_SPEC_CONF), g = j + 1.
-        // QDV1 采样起草（QWENOX_QDV1_SAMPLE，默认开，=0 关闭）：只跑串行
+        // QDV1 采样起草（QWENOX_QDV1_SAMPLE，默认关闭，=1 启用）：只跑串行
         // 草稿步（src == d_logits 的子表 logits）；C7 合批步已是全词表
         // gemm，src != d_logits 时保持原路线不变。
         // n_dv < top_k 时子表装不下，直接回退全词表路线。
@@ -14011,7 +14025,7 @@ struct GpuModel {
         // or leaving the rendezvous can change how many ngram tokens are
         // verified, and hence the request's sampling stream.
         const int joint_live = vr_on && vseg_active_fn ? vseg_active_fn() : 0;
-        const int jcap = occ.eff_b(joint_live) > 1 ? 7 : 8;
+        const int jcap = std::min(occ.eff_b(joint_live) > 1 ? 7 : 8, spec_max_gamma_cap());
         if (joint_sampled_on() && g >= 1 && g < jcap && ng_open && want > g) {
           const std::vector<int64_t> ext =
               build_jx_ext(chist, cur, drafts.data(), g, jx_ngram.n);

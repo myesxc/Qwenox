@@ -4279,7 +4279,10 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
                                           parser.content()));
         }
         for (const auto& call : parser.calls()) {
-            output.push_back(tool_call_item(make_id("fc_"), call.id, "completed",
+            const responses_tools::Origin* so = rtctx.map.find(call.name);
+            const std::string item_id =
+                (so != nullptr && so->custom()) ? ("ctc_" + call.id) : make_id("fc_");
+            output.push_back(tool_call_item(item_id, call.id, "completed",
                                             call.name, call.arguments).first);
         }
         json response = response_object(incomplete ? "incomplete" : "completed", output, &o);
@@ -4445,6 +4448,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
         std::string arguments;
     };
     std::vector<CallState> call_states;
+    std::optional<http::Error> deferred_stream_error;
     auto dispatch_tool_events = [&](const std::vector<toolparse::Event>& events) {
         for (const auto& parsed : events) {
             if (parsed.type == toolparse::EventType::Content) {
@@ -4483,8 +4487,14 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
                 call.arguments = parsed.data;
                 const responses_tools::Origin* so = rtctx.map.find(call.name);
                 const bool custom = so != nullptr && so->custom();
-                auto restored = tool_call_item(call.item_id, call.call_id, "completed",
-                                               call.name, call.arguments);
+                std::pair<json, std::string> restored;
+                try {
+                    restored = tool_call_item(call.item_id, call.call_id, "completed",
+                                              call.name, call.arguments);
+                } catch (const http::Error& e) {
+                    deferred_stream_error = e;
+                    return false;
+                }
                 if (custom) {
                     if (!event("response.custom_tool_call_input.delta",
                                json{{"item_id", call.item_id},
@@ -4566,16 +4576,26 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
                 return dispatch_tool_events(parser.feed(content_delta));
             },
             id, on_wait);
+        if (deferred_stream_error) throw *deferred_stream_error;
         if (o.client_gone) return;
         if (!tool_setup.choice.forced()) {
             std::string reasoning_delta, content_delta;
             splitter.finish(&reasoning_delta, &content_delta);
             if (!emit_reasoning(reasoning_delta)) return;
             if (!finish_reasoning()) return;
-            if (!dispatch_tool_events(parser.feed(content_delta))) return;
-            if (!dispatch_tool_events(parser.feed(o.reasoning_calls))) return;
+            if (!dispatch_tool_events(parser.feed(content_delta))) {
+                if (deferred_stream_error) throw *deferred_stream_error;
+                return;
+            }
+            if (!dispatch_tool_events(parser.feed(o.reasoning_calls))) {
+                if (deferred_stream_error) throw *deferred_stream_error;
+                return;
+            }
         }
-        if (!dispatch_tool_events(parser.finish())) return;
+        if (!dispatch_tool_events(parser.finish())) {
+            if (deferred_stream_error) throw *deferred_stream_error;
+            return;
+        }
         if (!finish_message() || !ensure_created()) return;
 
         // Flush calls still open at end of stream as per-item "incomplete".

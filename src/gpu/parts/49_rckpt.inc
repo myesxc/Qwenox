@@ -247,28 +247,41 @@ static bool prefix_of(const std::vector<int>& t,
 // Publish only after capture succeeded. This also runs for a deduplicated
 // checkpoint: a former full-prompt save may now be a retry prefix of a longer
 // request and must acquire the same retention priority as a newly captured one.
-static void retain_and_push(Ck&& ck, bool retry) {
+static bool retain_and_push(Ck&& ck, bool retry) {
+  const std::vector<int> saved_toks = ck.toks;
+  const bool saved_mrope = ck.mrope;
+  const uint64_t saved_img = ck.img_hash;
   if (retry) {
     const std::vector<char> prot = prot_flags();
     bool old_prefix = false;
+    bool old_superset = false;
     for (size_t i = 0; i < g_list.size(); ++i)
       if (g_list[i].prot) {
         old_prefix = g_list[i].toks.size() < ck.toks.size() &&
                      prefix_of(g_list[i].toks, ck.toks);
+        old_superset = ck.toks.size() < g_list[i].toks.size() &&
+                       prefix_of(ck.toks, g_list[i].toks);
         break;
       }
-    const qwenox::resume_policy::ProtectAction act =
-        qwenox::resume_policy::protect_slot(prot.data(), prot.size(),
-                                           g_long_min, ck.toks.size(), old_prefix);
-    if (act.drop >= 0) release_drop_at((size_t)act.drop);
-    if (act.demote >= 0) g_list[(size_t)act.demote].prot = false;
-    ck.prot = act.protect_new;
-    if (ck.prot)
-      fprintf(stderr, "[rckpt] protected %zu-token long-prefix checkpoint\n",
-              ck.toks.size());
+    if (!old_superset) {
+      const qwenox::resume_policy::ProtectAction act =
+          qwenox::resume_policy::protect_slot(prot.data(), prot.size(),
+                                             g_long_min, ck.toks.size(), old_prefix);
+      if (act.drop >= 0) release_drop_at((size_t)act.drop);
+      if (act.demote >= 0) g_list[(size_t)act.demote].prot = false;
+      ck.prot = act.protect_new;
+      if (ck.prot)
+        fprintf(stderr, "[rckpt] protected %zu-token long-prefix checkpoint\n",
+                ck.toks.size());
+    }
   }
   g_list.push_back(std::move(ck));
   shrink_cap();
+  for (const auto& e : g_list) {
+    if (e.toks == saved_toks && e.mrope == saved_mrope && e.img_hash == saved_img)
+      return true;
+  }
+  return false;
 }
 
 bool enabled() { return g_on; }
@@ -340,8 +353,7 @@ bool save(GpuModel& m, const std::vector<int>& toks, bool mtp = false,
       if (it->mtp_ok || !mtp_ok) {  // same state already cached: bump LRU
         Ck mv = std::move(*it);
         g_list.erase(it);
-        retain_and_push(std::move(mv), retry);
-        return true;
+        return retain_and_push(std::move(mv), retry);
       }
       // Capture the MTP-capable replacement before releasing the old copy.
       // Allocation/copy failure must leave the previously published point usable.
@@ -399,8 +411,7 @@ bool save(GpuModel& m, const std::vector<int>& toks, bool mtp = false,
   // checkpoints never touch the slot, so interleaved roughly-45K requests
   // cannot evict a protected long point. Non-retry checkpoints (a full-prompt
   // save at the prompt length) skip the slot entirely.
-  retain_and_push(std::move(ck), retry);
-  return true;
+  return retain_and_push(std::move(ck), retry);
 }
 
 // Longest checkpoint whose tokens are a strict prefix of `prompt` (strictly
