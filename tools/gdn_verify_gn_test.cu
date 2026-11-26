@@ -4,7 +4,7 @@
 //   (ref) k_gdn_verify_ro + k_gdn_gatednorm_b<true>
 // against the single fused launch
 //   (got) k_gdn_verify_ro_gn
-// for P in {1,2,3,4,5,8,9,16,65}, requiring (a) S byte-identical before/after
+// for P in {1..9}, requiring (a) S byte-identical before/after
 // on both paths (read-only state) and (b) the bf16 gatednorm payload
 // byte-identical (100% 0-ULP), then times the 36-GDN-layer-equivalent cost of
 // each path and prints the speedup.

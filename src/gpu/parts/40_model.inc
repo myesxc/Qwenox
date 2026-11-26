@@ -158,7 +158,9 @@ struct GpuModel {
     }
     // A probe round measures the content with a short capped draft; a good
     // result reopens the leg to full-length drafts on the next round.
-    bool probing() const { return !disabled() && rounds >= 4 && ema < 0.7; }
+    bool probing() const {
+      return !disabled() && ((rounds >= 2 && ema < 0.6) || (rounds >= 4 && ema < 0.7));
+    }
     // QWENOX_NGRAM_SAMPLE_CAP=N (sampled requests, chain-sample; default 0 =
     // off): until an ngram round commits its whole draft, cap the next draft
     // at N tokens. A sampled ngram round costs checkpoint + verify + replay +
@@ -12039,8 +12041,10 @@ struct GpuModel {
   }
   bool ngram_snap_ok(int cs) const {
     static const bool on = !env_zero("QWENOX_NGRAM_SNAP");
-    return on && !ngram_legacy_final && !ngram_legacy_gdn &&
-           cs >= 1 && cs + 1 <= kVSnapRows;
+    return on && nslots == 1 && !gdn_loop && !ngram_legacy_final &&
+           !ngram_legacy_gdn && d_grow && d_csnap &&
+           (!ckpt_iraw || d_iproj_snap) &&
+           cs >= 1 && cs <= 8 && cs + 1 <= kVSnapRows;
   }
   void ngram_snap_finish(int base, int keep, int cs, size_t history_size,
                          const std::vector<int>& tokens, bool full_ok) {
