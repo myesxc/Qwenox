@@ -16,7 +16,8 @@ KANA = [(0x3040, 0x30FF)]
 HANGUL = [(0xAC00, 0xD7AF), (0x1100, 0x11FF)]
 CYRILLIC = [(0x0400, 0x04FF)]
 ARABIC = [(0x0600, 0x06FF), (0x0750, 0x077F)]
-SCRIPTS = {"cjk": CJK, "kana": KANA, "hangul": HANGUL,
+PUNCT = [(0x2000, 0x206F), (0x2190, 0x22FF), (0x3000, 0x303F), (0xFE30, 0xFE4F), (0xFF00, 0xFFEF)]
+SCRIPTS = {"cjk": CJK, "kana": KANA, "hangul": HANGUL, "punct": PUNCT,
            "cyrillic": CYRILLIC, "arabic": ARABIC}
 
 
@@ -44,8 +45,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokenizer", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--prefix", type=int, default=32768)
-    ap.add_argument("--scripts", default="cjk,kana,hangul")
+    ap.add_argument("--prefix", type=int, default=100000)
+    ap.add_argument("--scripts", default="cjk,kana,hangul,punct")
     ap.add_argument("--vocab-size", type=int, default=248320)
     args = ap.parse_args()
 

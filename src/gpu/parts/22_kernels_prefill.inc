@@ -1758,6 +1758,8 @@ __device__ __forceinline__ void qsa_wmma_body(
       if (token >= kb + P || ((kb + P) & ~3) < ga_) return;
     } else if (dvb_edge == 2) {
       if (token >= ga_ || token >= kb + P) return;  // left edge [fa, min(ga, kb+P))
+    } else if (token >= kb + P) {
+      return;
     }
   }
   const int qrow = token - kb;  // batch-local q/out row; token stays absolute
@@ -2041,6 +2043,358 @@ __global__ void __launch_bounds__(256)
   qsa_wmma_body<TransposedV, Paged, Dense>(
       (int)blockIdx.x, (int)blockIdx.y, q, kc, vc, vct, out, P, dh, hkv, hq,
       selected, first, kbase, ptab, dvb, dvb_edge);
+}
+// --- k_qsa_wmma_split: sparse split-key flash attention (256 thr = 8 warps) ---
+// Flash-decoding variant of k_qsa_wmma for tiny speculative verify batches
+// (KV_TYPE=q8, P = 2..16). Grid (nsparse, hkv, nsplit): each z-slice runs the
+// verbatim QK WMMA + block-wide online max + PV WMMA loop of
+// qsa_wmma_body<false, Paged, false, KVT> over a contiguous [it0, it1) window
+// of the 128-key iterations, then writes its unnormalized partials (block-wide
+// m_split/l_split per query head + warp-private 32-dim O accumulators) to
+// part_ml / part_o. m_run[e] is a block-wide online max here (mrow is reduced
+// over all 8 warps each iteration), so every warp owns the same m_split scalar
+// per head; l_run[e] is warp-local and reduced block-wide at the end exactly
+// like the single-kernel final. Empty splits (it0 >= it1, e.g. qw_niter = 17
+// spread over 8 slices) write an identity partial (m = -1e30, l = 0, zero acc)
+// and return; k_qsa_wmma_split_combine merges all nsplit partials with the
+// usual exp(m_sp - M) weighting. r indexes query heads 0..15 (12 live when
+// hq/hkv = 12); part layouts (this is the WP2-2 / WP2-3 shared contract):
+//   part_ml[(((bx*hkv+kvh)*nsplit + sp)*16 + r)*2 + {0,1}] = {m_split, l_split}
+//   part_o [(((bx*hkv+kvh)*nsplit + sp)*16 + r)*dh + dim]  = raw acc (unnorm.)
+// Workspace is statically sized for P<=16, hkv=2, nsplit<=8 (kQsaVerifySplit*).
+template <bool Paged, typename KVT>
+__global__ void __launch_bounds__(256)
+    k_qsa_wmma_split(const float* __restrict__ q, const KVT* __restrict__ kc,
+                     const KVT* __restrict__ vc, float* __restrict__ part_o,
+                     float* __restrict__ part_ml, int P,
+                     int dh, int hkv, int hq, const int* __restrict__ selected,
+                     int first, int kbase = 0,
+                     const int* __restrict__ ptab = nullptr,
+                     const int* __restrict__ dvb = nullptr, int nsplit = 1) {
+  (void)P;
+  const int bx = (int)blockIdx.x, kvh = (int)blockIdx.y, sp = (int)blockIdx.z;
+  const int kb = dvb ? *dvb : kbase;
+  const int token = (dvb ? max(kb, qsa_index_first()) : first) + bx;
+  const int qrow = token - kb;
+  if (dvb && token >= kb + P) return;  // out-of-range dvb row (mirror k_qsa_wmma)
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  const int* blocks =
+      selected + (size_t)(dvb ? token - kb : bx) * g_index_budget_d;
+  const int ntok = qsa_index_tokens() + (token + 1) % 4;
+  const long tail0 = ((token + 1) / 4) * 4L;
+  const int qw_niter = (qsa_index_first() + QW_KITER - 1) / QW_KITER;
+  const int it_per = (qw_niter + nsplit - 1) / nsplit;
+  const int it0 = sp * it_per;
+  const int it1 = min(qw_niter, it0 + it_per);
+  float m_run[8], l_run[8];  // per-elem qrow state (row = lane<16 ? e : 8+e)
+#pragma unroll
+  for (int e = 0; e < 8; ++e) { m_run[e] = -1e30f; l_run[e] = 0.f; }
+  float acc[2][8];  // 2 d-tiles; warp w owns dims [w*32, +32)
+#pragma unroll
+  for (int dt = 0; dt < 2; ++dt)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[dt][e] = 0.f;
+  const size_t pg =
+      (size_t)((size_t)(bx * hkv + kvh) * nsplit + sp) * 16;  // r-units
+  if (it0 >= it1) {
+    // empty split: identity partial (m = -1e30, l = 0, zero acc). Exactly one
+    // thread writes each part_ml head (threadIdx.x < 16) and the part_o sweep
+    // visits every (r, dim) exactly once, so no scalar has a second writer.
+    if (threadIdx.x < 16) {
+      const int r = threadIdx.x;
+      part_ml[(pg + r) * 2] = -1e30f;
+      part_ml[(pg + r) * 2 + 1] = 0.f;
+    }
+    for (int idx = threadIdx.x; idx < 16 * 256; idx += 256) {
+      const int r = idx / 256, dim = idx % 256;
+      part_o[(pg + r) * (size_t)dh + dim] = 0.f;
+    }
+    return;
+  }
+  const float scale = 1.f / sqrtf((float)dh);
+  int qrowA = -1;  // A=Q role lane -> qrow
+  if (lane < 16 && !(lane & 1)) qrowA = lane / 2;
+  else if (lane >= 17 && (lane & 1)) qrowA = 8 + (lane - 17) / 2;
+  const int keylane = lane & 15;
+  __shared__ uint16_t Qs[16][QW_DH + 8];     // 8704B
+  __shared__ uint16_t Pbuf[2][16][136];      // [phase][qrow][key], double-buffered
+  __shared__ float Mx[8][16];
+  __shared__ float Lf[8][16];
+  // stage q tile (fp32 global -> bf16 RNE LDS; rows >= hq/hkv stay zero)
+  {
+    const float* qb = q + ((size_t)qrow * hq + kvh * (hq / hkv)) * dh;
+    for (int i = threadIdx.x; i < 16 * (QW_DH / 8); i += 256) {
+      int r = i / (QW_DH / 8), c8 = i % (QW_DH / 8);
+      uint4 v = {0, 0, 0, 0};
+      if (r < hq / hkv) {
+        const float4* q4 = (const float4*)(qb + r * dh + c8 * 8);
+        float4 a = q4[0], b = q4[1];
+        v.x = qw_pack2<KVT>(a.x, a.y); v.y = qw_pack2<KVT>(a.z, a.w);
+        v.z = qw_pack2<KVT>(b.x, b.y); v.w = qw_pack2<KVT>(b.z, b.w);
+      }
+      *(uint4*)&Qs[r][c8 * 8] = v;
+    }
+  }
+  __syncthreads();
+#pragma unroll 1
+  for (int it = it0; it < it1; ++it) {
+    const int kbase = it * QW_KITER + w * QW_KTILE;
+    // ---------------- QK: S = Q·Kᵀ ----------------
+    qw_floatx8 s0 = {0, 0, 0, 0, 0, 0, 0, 0}, s1 = s0;
+    int gkey = kbase + keylane;
+    long src = 0;
+    if (gkey < ntok) {
+      src = gkey < qsa_index_tokens() ? 4L * blocks[gkey / 4] + gkey % 4
+                                     : tail0 + gkey - qsa_index_tokens();
+    }
+    if constexpr (Paged) src = kv_row(ptab, (int)src);
+    const auto kp = kv_view(kc) + ((size_t)src * hkv + kvh) * dh;
+#pragma unroll
+    for (int k4 = 0; k4 < 4; ++k4) {
+      qw_shortx16 a[4], b[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        a[j] = qrowA >= 0 ? qw_ld16(&Qs[qrowA][(k4 * 4 + j) * 16]) : qw_zero16();
+        b[j] = qw_ld16(kp + (k4 * 4 + j) * 16);
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if ((k4 * 4 + j) & 1)
+          s1 = qw_mma<KVT>(a[j], b[j], s1);
+        else
+          s0 = qw_mma<KVT>(a[j], b[j], s0);
+      }
+    }
+    qw_floatx8 s;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) s[e] = (s0[e] + s1[e]) * scale;
+    if (gkey >= ntok)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) s[e] = -1e30f;
+    // warp-level row max via butterflies (halves stay separate: xor < 16)
+    float pm[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      float m = s[e];
+      m = fmaxf(m, __shfl_xor_sync(~0ull, m, 1));
+      m = fmaxf(m, __shfl_xor_sync(~0ull, m, 2));
+      m = fmaxf(m, __shfl_xor_sync(~0ull, m, 4));
+      m = fmaxf(m, __shfl_xor_sync(~0ull, m, 8));
+      pm[e] = m;
+    }
+    if (lane < 8) Mx[w][lane] = pm[lane];
+    else if (lane >= 16 && lane < 24) Mx[w][8 + lane - 16] = pm[lane - 16];
+    __syncthreads();
+    // single-barrier block max: lane l<16 reduces row l, broadcast via shfl
+    float mrow = -1e30f;
+    if (lane < 16) {
+      float m = Mx[0][lane];
+#pragma unroll
+      for (int ww = 1; ww < 8; ++ww) m = fmaxf(m, Mx[ww][lane]);
+      mrow = m;
+    }
+    // per-elem: p = exp(s - mn), l partial, cf rescale
+    uint16_t pb[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      int r = (lane < 16) ? e : 8 + e;
+      float mn = fmaxf(m_run[e], __shfl_sync(~0ull, mrow, r));
+      float p = (s[e] <= -1e29f) ? 0.f : __expf(s[e] - mn);
+      pb[e] = qw_f2bits<KVT>(p);
+      float cf = __expf(m_run[e] - mn);
+      float ls = p;
+      ls += __shfl_xor_sync(~0ull, ls, 1);
+      ls += __shfl_xor_sync(~0ull, ls, 2);
+      ls += __shfl_xor_sync(~0ull, ls, 4);
+      ls += __shfl_xor_sync(~0ull, ls, 8);
+      l_run[e] = l_run[e] * cf + ls;
+      m_run[e] = mn;
+      acc[0][e] *= cf;
+      acc[1][e] *= cf;
+    }
+    // ---------------- P to LDS transposed ----------------
+    {
+      int wkey = w * QW_KTILE + keylane;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        int r = (lane < 16) ? e : 8 + e;
+        Pbuf[it & 1][r][wkey] = pb[e];
+      }
+    }
+    __syncthreads();
+    // ---------------- PV: warp w owns dims [w*32, +32) ----------------
+    int pr = (lane < 16) ? lane / 2 : 8 + (lane - 17) / 2;
+    bool pact = (lane < 16 && !(lane & 1)) || (lane >= 17 && (lane & 1));
+#pragma unroll 1
+    for (int ks = 0; ks < QW_NKSTEP; ++ks) {
+      qw_shortx16 ap = pact ? qw_ld16(&Pbuf[it & 1][pr][ks * 16]) : qw_zero16();
+      // B = V frag: lane c elem k = V[key k][dim dt*16 + c16]. Row-major path:
+      // lane&15 = key, lane>>4 = d-tile: 2 x uint4 = 16 dims per lane.
+      int vk = it * QW_KITER + ks * QW_KTILE + (lane & 15);
+      long vs = 0;
+      if (vk < ntok) {
+        vs = vk < qsa_index_tokens() ? 4L * blocks[vk / 4] + vk % 4
+                                    : tail0 + vk - qsa_index_tokens();
+      }
+      if constexpr (Paged) vs = kv_row(ptab, (int)vs);
+      const auto vp =
+          kv_view(vc) + ((size_t)vs * hkv + kvh) * dh + w * 32 + (lane >> 4) * 16;
+      unsigned va[8];
+      auto frag = qw_ld16(vp);
+      // Rejected/future rows must have no arithmetic effect on this row.
+      if constexpr (sizeof(KVT) == sizeof(KvQ8Block) ||
+                    std::is_same<KVT, __half>::value) {
+        if (vk >= ntok) frag = qw_zero16();
+      }
+      memcpy(va, &frag, sizeof va);
+      tr16x16_bf16(va);  // half (lane>>4) now holds B cols of d-tile (lane>>4)
+      unsigned vo[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) vo[j] = __shfl_xor_sync(~0ull, va[j], 16);
+#pragma unroll
+      for (int dt = 0; dt < 2; ++dt) {
+        unsigned bs[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+          bs[j] = ((unsigned)(lane >> 4) == (unsigned)dt) ? va[j] : vo[j];
+        qw_shortx16 bv;
+        memcpy(&bv, bs, 32);
+        qw_floatx8 o;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) o[e] = acc[dt][e];
+        o = qw_mma<KVT>(ap, bv, o);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[dt][e] = o[e];
+      }
+    }
+  }
+  // ---------------- final: block-wide l sum + write partials ----------------
+  __shared__ float Lsum[16];
+  __shared__ float Mfin[16];
+  if (lane < 8) Lf[w][lane] = l_run[lane];
+  else if (lane >= 16 && lane < 24) Lf[w][8 + lane - 16] = l_run[lane - 16];
+  if (w == 0) {
+    if (lane < 8) Mfin[lane] = m_run[lane];
+    else if (lane >= 16 && lane < 24) Mfin[8 + lane - 16] = m_run[lane - 16];
+  }
+  __syncthreads();
+  // per-head block-wide l_split sum, computed by one thread each (0..15)
+  if (threadIdx.x < 16) {
+    const int r = threadIdx.x;
+    float t = 0.f;
+#pragma unroll
+    for (int ww = 0; ww < 8; ++ww) t += Lf[ww][r];
+    Lsum[r] = t;
+  }
+  // m_split[r] = Mfin[r], l_split[r] = Lsum[r], each float written by exactly
+  // one thread (threadIdx.x < hq/hkv for the live heads, tid 12..15 pad).
+  if (threadIdx.x < hq / hkv) {
+    part_ml[(pg + threadIdx.x) * 2] = Mfin[threadIdx.x];
+    part_ml[(pg + threadIdx.x) * 2 + 1] = Lsum[threadIdx.x];
+  } else if (threadIdx.x < 16) {
+    part_ml[(pg + threadIdx.x) * 2] = -1e30f;
+    part_ml[(pg + threadIdx.x) * 2 + 1] = 0.f;
+  }
+  int c16 = lane & 15;
+#pragma unroll
+  for (int dt = 0; dt < 2; ++dt)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int r = (lane < 16) ? e : 8 + e;
+      if (r < hq / hkv)
+        part_o[(pg + r) * (size_t)dh + w * 32 + dt * 16 + c16] = acc[dt][e];
+    }
+}
+
+// --- k_qsa_wmma_split_combine: merge nsplit partials into the final row ------
+// Standard flash-decoding merge: for each query head r < hq / hkv compute
+//   M    = max over splits with l_sp > 0 of m_sp
+//   L    = sum_sp exp(m_sp - M) * l_sp
+//   O    = sum_sp exp(m_sp - M) * part_o_sp(dim)
+//   out  = O / L   (0 when every split is empty / degenerate)
+// Grid (nsparse, hkv), 256 threads; thread d drives dim d of every head.
+// qrow reproduces the qsa_wmma_body token -> batch-local row mapping exactly.
+__global__ void __launch_bounds__(256)
+    k_qsa_wmma_split_combine(const float* __restrict__ part_ml,
+                             const float* __restrict__ part_o,
+                             float* __restrict__ out, int P,
+                             int dh, int hkv, int hq, int nsplit,
+                             int first, int kbase = 0,
+                             const int* __restrict__ dvb = nullptr) {
+  (void)P;
+  const int bx = (int)blockIdx.x, kvh = (int)blockIdx.y;
+  const int kb = dvb ? *dvb : kbase;
+  const int token = (dvb ? max(kb, qsa_index_first()) : first) + bx;
+  const int qrow = token - kb;
+  if (dvb && token >= kb + P) return;  // out-of-range dvb row (mirror k_qsa_wmma)
+  const int tid = threadIdx.x;
+  if (tid >= dh) return;
+  const size_t pg = (size_t)((size_t)(bx * hkv + kvh) * nsplit) * 16;  // r-units
+  for (int r = 0; r < hq / hkv; ++r) {
+    float m_tot = -1e30f, l_tot = 0.f, o_tot = 0.f;
+    for (int sp = 0; sp < nsplit; ++sp) {
+      const float m_sp = part_ml[(pg + (size_t)sp * 16 + r) * 2];
+      const float l_sp = part_ml[(pg + (size_t)sp * 16 + r) * 2 + 1];
+      if (l_sp > 0.f) m_tot = fmaxf(m_tot, m_sp);
+    }
+    const bool valid = m_tot > -1e29f;
+    for (int sp = 0; sp < nsplit; ++sp) {
+      const float m_sp = part_ml[(pg + (size_t)sp * 16 + r) * 2];
+      const float l_sp = part_ml[(pg + (size_t)sp * 16 + r) * 2 + 1];
+      const float scale =
+          (l_sp > 0.f && valid) ? __expf(m_sp - m_tot) : 0.f;
+      l_tot += l_sp * scale;
+      o_tot += part_o[(pg + (size_t)sp * 16 + r) * (size_t)dh + tid] * scale;
+    }
+    const float inv = l_tot > 0.f ? 1.f / l_tot : 0.f;
+    out[((size_t)qrow * hq + kvh * (hq / hkv) + r) * (size_t)dh + tid] =
+        o_tot * inv;
+  }
+}
+
+// --- qsa_wmma_sparse_split_launch: host wrapper (WP2-2 <-> WP2-3 contract) ----
+// P <= kQsaVerifySplitMaxP, hkv = 2, dh = 256, nsplit <= kQsaVerifySplitMaxS:
+//   part_o:  16 * 2 * 8 * 16 * 256 * sizeof(float) = 4,194,304 bytes (4 MiB)
+//   part_ml: 16 * 2 * 8 * 16 * 2   * sizeof(float) =    32,768 bytes (32 KiB)
+// nsplit == 1 (or an out-of-contract size) falls back to the original single
+// k_qsa_wmma<false, Paged, false, KVT> launch so the reference path is
+// bit-identical for existing callers.
+static constexpr int kQsaVerifySplitMaxP = 16;
+static constexpr int kQsaVerifySplitMaxS = 8;
+
+template <bool Paged, typename KVT>
+static inline void qsa_wmma_sparse_split_launch(
+    const float* q, const KVT* kc, const KVT* vc, float* out,
+    float* part_o, float* part_ml,
+    int P, int nsparse, int dh, int hkv, int hq,
+    const int* selected, int first, int kbase,
+    const int* ptab, const int* dvb, int nsplit, hipStream_t str) {
+  const auto fallback = [&]() {
+    k_qsa_wmma<false, Paged, false, KVT><<<dim3(nsparse, hkv), 256, 0, str>>>(
+        q, kc, vc, nullptr, out, P, dh, hkv, hq, selected, first, kbase, ptab,
+        dvb);
+  };
+  if (nsparse <= 0 || hkv <= 0 || P <= 0) return;  // nothing to compute
+  if (nsplit <= 1) {
+    fallback();
+    return;
+  }
+  if (nsplit > kQsaVerifySplitMaxS) nsplit = kQsaVerifySplitMaxS;
+  // Contract fallback: workspace (sized for kQsaVerifySplitMaxP / hkv=2 /
+  // kQsaVerifySplitMaxS / 16 padded heads / dh=256), the dvb-mode row bounds
+  // and the r-count layout assume these exact conditions.
+  if (dvb != nullptr || part_o == nullptr || part_ml == nullptr ||
+      P > kQsaVerifySplitMaxP || nsparse > kQsaVerifySplitMaxP || hkv > 2 ||
+      dh != 256 || hq / hkv <= 0 || hq / hkv > 16) {
+    fallback();
+    return;
+  }
+  k_qsa_wmma_split<Paged, KVT>
+      <<<dim3(nsparse, hkv, nsplit), 256, 0, str>>>(
+          q, kc, vc, part_o, part_ml, P, dh, hkv, hq, selected, first, kbase,
+          ptab, dvb, nsplit);
+  k_qsa_wmma_split_combine<<<dim3(nsparse, hkv), 256, 0, str>>>(
+      part_ml, part_o, out, P, dh, hkv, hq, nsplit, first, kbase, dvb);
 }
 // Batched multi-segment verify: the dense (or sparse) attention rows of every
 // segment in ONE launch. Launch row i belongs to segment rowseg[i] and is

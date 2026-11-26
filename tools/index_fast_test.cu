@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "parts/09_kernels_index.inc"
+#include <rocprim/block/block_radix_sort.hpp>
 
 #define CK(x)                                                                    \
   do {                                                                           \
@@ -207,6 +208,136 @@ static void check_select(const char* tag, const float* d_sc, int stride, int fir
     printf("\n");
     if (diff) g_fail = 1;
   }
+}
+
+// ---------------------------------------------------------------------------
+// WP-1 standalone references: bit-exact mirrors of the production decode path
+// (10_ple_io.inc) so the fused combined path can be checked without dragging
+// the engine's global state into this standalone TU. ptab == nullptr is the
+// identity layout. A non-identity shuffled ptab test below checks the exact
+// production page mapping ik_blk == (ptab[b >> 6] << 6) | (b & 63), i.e.
+// KV_PAGE_BLOCK_SHIFT = 6 (64 indexer blocks per 256-token KV page).
+__device__ __forceinline__ int w1_qsa_first() { return g_index_budget_d * 4 + 3; }
+__device__ __forceinline__ int w1_ik_blk(const int* __restrict__ ptab, int b) {
+  return ptab ? (ptab[b >> 6] << 6) | (b & 63) : b;
+}
+
+__global__ void k_index_scores_ref(const float* queries, const float* keys,
+                                   float* scores, int stride, const int* pos,
+                                   const int* __restrict__ ptab = nullptr) {
+  int b = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  int lane = threadIdx.x % warpSize;
+  if (*pos < w1_qsa_first() || b >= (*pos + 1) / 4) return;
+  const float* kb = keys + (size_t)w1_ik_blk(ptab, b) * 128;
+  for (int h = 0; h < 4; h++) {
+    float sum = 0.f;
+    for (int d = lane; d < 128; d += warpSize)
+      sum += queries[h * 128 + d] * kb[d];
+    for (int s = warpSize / 2; s; s >>= 1) sum += __shfl_down_sync(~0ull, sum, s);
+    if (!lane) scores[h * stride + b] = sum;
+  }
+}
+
+// Mirror of k_index_scores_comb_gs (10_ple_io.inc), kept verbatim so the
+// standalone test exercises the exact production algorithm bit-for-bit.
+__global__ void k_index_scores_comb_gs(const float* __restrict__ queries,
+                                       const float* __restrict__ keys,
+                                       float* __restrict__ scores,
+                                       const int* __restrict__ pos,
+                                       const int* __restrict__ ptab = nullptr) {
+  if (*pos < w1_qsa_first()) return;
+  const int n = (*pos + 1) / 4;
+  const int lane = threadIdx.x % warpSize;
+  const int wid = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  const int nwarp = gridDim.x * (blockDim.x / warpSize);
+  for (int b = wid; b < n; b += nwarp) {
+    const float* kb = keys + (size_t)w1_ik_blk(ptab, b) * 128;
+    float sum_h[4];
+#pragma unroll
+    for (int h = 0; h < 4; h++) {
+      float sum = 0.f;
+      for (int d = lane; d < 128; d += warpSize)
+        sum += queries[h * 128 + d] * kb[d];
+      for (int s = warpSize / 2; s; s >>= 1) sum += __shfl_down_sync(~0ull, sum, s);
+      sum_h[h] = sum;
+    }
+    if (lane == 0) {
+      float s = 0.f;
+#pragma unroll
+      for (int h = 0; h < 4; h++) s += fmaxf(0.f, sum_h[h]);
+      scores[b] = s * 0.08838834764831845f;
+    }
+  }
+}
+
+// Mirror of the production rocPRIM top-K selector (10_ple_io.inc k_index_select)
+// for the old decode reference path.
+template <int Items, int IB, bool Combined = false>
+__global__ void k_index_select_ref(const float* scores, int stride, int* selected,
+                                   int first, const int* pos = nullptr) {
+  static_assert(256 * Items > IB, "selector needs new score items");
+  constexpr int IdItems = IB / 256;
+  using TopSort = rocprim::block_radix_sort<uint64_t, 256, Items>;
+  using IdSort = rocprim::block_radix_sort<int, 256, IdItems>;
+  __shared__ union { typename TopSort::storage_type top; typename IdSort::storage_type ids; } storage;
+  __shared__ uint64_t best[IB];
+  int q = blockIdx.x, t = pos ? *pos : first + q, n = (t + 1) / 4;
+  int tid = threadIdx.x;
+  if (n <= IB) {
+    for (int i = tid; i < IB; i += 256)
+      selected[(size_t)q * IB + i] = i < n ? i : -1;
+    return;
+  }
+  for (int i = tid; i < IB; i += 256) best[i] = 0;
+  __syncthreads();
+  for (int base = 0; base < n; base += 256 * Items - IB) {
+    uint64_t items[Items];
+    for (int i = 0; i < Items; i++) {
+      int rank = tid * Items + i;
+      if (rank < IB) items[i] = best[rank];
+      else {
+        int b = base + rank - IB;
+        float s = 0.f;
+        if constexpr (Combined) {
+          if (b < n) s = scores[(size_t)q * stride + b];
+        } else {
+          if (b < n)
+            for (int h = 0; h < 4; h++) s += fmaxf(0.f, scores[((size_t)q * 4 + h) * stride + b]);
+          s *= 0.08838834764831845f;
+        }
+        items[i] = b < n ? ((uint64_t)__float_as_uint(s) << 32) | (0xffffffffu - (uint32_t)b) : 0;
+      }
+    }
+    TopSort().sort_desc(items, storage.top);
+    __syncthreads();
+    for (int i = 0; i < Items; i++)
+      if (tid * Items + i < IB) best[tid * Items + i] = items[i];
+    __syncthreads();
+  }
+  int ids[IdItems];
+  for (int i = 0; i < IdItems; i++)
+    ids[i] = (int)(0xffffffffu - (uint32_t)best[tid * IdItems + i]);
+  __syncthreads();
+  IdSort().sort(ids, storage.ids);
+  for (int i = 0; i < IdItems; i++)
+    selected[(size_t)q * IB + tid * IdItems + i] = ids[i];
+}
+
+static void w1_cmp(const char* tag, int n, const char* what, int ib,
+                   const int* d_inew, const int* d_ref) {
+  std::vector<int> hr(ib), hn(ib);
+  CK(hipMemcpy(hr.data(), d_ref, (size_t)ib * 4, hipMemcpyDeviceToHost));
+  CK(hipMemcpy(hn.data(), d_inew, (size_t)ib * 4, hipMemcpyDeviceToHost));
+  int diff = 0, fd = -1;
+  for (int i = 0; i < ib; i++)
+    if (hr[i] != hn[i]) {
+      if (fd < 0) fd = i;
+      diff++;
+    }
+  printf("  %-32s n=%-7d %-22s %s", tag, n, what, diff ? "DIFF" : "identical");
+  if (diff) printf(" (%d, first i=%d: %d vs %d)", diff, fd, hr[fd], hn[fd]);
+  printf("\n");
+  if (diff) g_fail = 1;
 }
 
 int main(int argc, char** argv) {
@@ -460,6 +591,200 @@ int main(int argc, char** argv) {
           sb2 = time_ms(sbf, iters), sh2 = time_ms(sfh, iters);
     printf("  %-18s select old %7.3f ms  new %7.3f ms  x%.2f  bf16 %7.3f ms  x%.2f  f16 %7.3f ms  x%.2f\n",
            c.name, so, sn, so / sn, sb2, sn / sb2, sh2, sn / sh2);
+  }
+
+  printf("== WP-1: k_index_scores_comb_gs + k_index_select_pos_comb (1M decode hot path)\n");
+  {
+    const int max_n = 262144;
+    const int pos_case_n[] = {-1, -2, 128, 512, 2048, 8192, 8193, 65536, 262144};
+    const char* pos_case_name[] = {"pos<first", "first sp-blk", "n=128", "n=512",
+                                   "n=2048", "n=8192", "n=8193", "n=65536", "n=262144"};
+    float *d_sc, *d_sref;
+    int *d_inew, *d_in_c64;
+    int *d_nref512, *d_nref1024, *d_tref512, *d_tref1024, *d_pos;
+    CK(hipMalloc(&d_sc, (size_t)max_n * 4));
+    CK(hipMalloc(&d_sref, (size_t)max_n * 4 * 4));
+    CK(hipMalloc(&d_inew, 1024 * 4));
+    CK(hipMalloc(&d_in_c64, 1024 * 4));
+    CK(hipMalloc(&d_nref512, 512 * 4));
+    CK(hipMalloc(&d_nref1024, 1024 * 4));
+    CK(hipMalloc(&d_tref512, 512 * 4));
+    CK(hipMalloc(&d_tref1024, 1024 * 4));
+    CK(hipMalloc(&d_pos, 4));
+    // WP-1 covers n up to 262144 blocks (1M context): a dedicated fully-initial
+    // 262144x128 key buffer so block b in [65536, 262144) never OOBs the
+    // 65536x128 d_k used by the earlier score/select sections.
+    const size_t k1m_rows = 262144, k1m_nf = k1m_rows * 128;
+    float* d_k1m;
+    CK(hipMalloc(&d_k1m, k1m_nf * 4));
+    std::vector<float> hk1m(k1m_nf);
+    for (size_t r = 0; r < k1m_rows; r++) {
+      float sc = 0.6f + (float)(r % 5) * 0.15f;
+      for (int d = 0; d < 128; d++) hk1m[r * 128 + d] = nd(rng) * sc;
+    }
+    CK(hipMemcpy(d_k1m, hk1m.data(), k1m_nf * 4, hipMemcpyHostToDevice));
+    int cur_budget = 512;
+    auto set_budget = [&](int b) {
+      if (b != cur_budget) {
+        CK(hipMemcpyToSymbol(g_index_budget_d, &b, 4));
+        cur_budget = b;
+      }
+    };
+    const int gsc_cap = 2048;  // mirror of index_score_ctas_cap() default
+    // Random-score rows from the real indexer q/k: fused scorer + pos_comb vs
+    // the original k_index_scores + rocPRIM selectors, both budgets.
+    for (int bi = 0; bi < 2; bi++) {
+      const int budget = bi == 0 ? 512 : 1024;
+      set_budget(budget);
+      printf("  -- budget=%d random rows\n", budget);
+      for (int k = 0; k < (int)(sizeof(pos_case_n) / sizeof(pos_case_n[0])); k++) {
+        const int pc = pos_case_n[k];
+        // -1: pos just below the first eligible block; -2: exactly at the
+        // first sparse-block boundary pos = budget * 4 + 3 (n = budget + 1).
+        int pos = pc == -1 ? budget * 4 + 2 : (pc == -2 ? budget * 4 + 3 : pc * 4 - 1);
+        const int n = (pos + 1) / 4;
+        CK(hipMemcpy(d_pos, &pos, 4, hipMemcpyHostToDevice));
+        k_index_scores_ref<<<(n + 3) / 4, 128>>>(d_q, d_k1m, d_sref, n, d_pos, nullptr);
+        CK(hipGetLastError());
+        k_index_scores_comb_gs<<<std::min((n + 3) / 4, gsc_cap), 128>>>(
+            d_q, d_k1m, d_sc, d_pos, nullptr);
+        CK(hipGetLastError());
+        CK(hipMemset(d_inew, 0x7f, 1024 * 4));
+        k_index_select_pos_comb<<<1, 256>>>(d_sc, n, d_inew, 0, ISEL_CAP, d_pos);
+        CK(hipGetLastError());
+        if (budget == 512) {
+          CK(hipMemset(d_nref512, 0x7f, 512 * 4));
+          k_index_select_ref<4, 512, false><<<1, 256>>>(d_sref, n, d_nref512, 0, d_pos);
+        } else {
+          CK(hipMemset(d_nref1024, 0x7f, 1024 * 4));
+          k_index_select_ref<8, 1024, false><<<1, 256>>>(d_sref, n, d_nref1024, 0, d_pos);
+        }
+        CK(hipMemset(d_tref512, 0x7f, 512 * 4));
+        CK(hipMemset(d_tref1024, 0x7f, 1024 * 4));
+        k_index_select_ref<4, 512, true><<<1, 256>>>(d_sc, n, d_tref512, 0, d_pos);
+        k_index_select_ref<8, 1024, true><<<1, 256>>>(d_sc, n, d_tref1024, 0, d_pos);
+        CK(hipGetLastError());
+        CK(hipDeviceSynchronize());
+        w1_cmp(pos_case_name[k], n, "vs old nc scores", budget,
+               d_inew, budget == 512 ? d_nref512 : d_nref1024);
+        w1_cmp(pos_case_name[k], n, "vs combined true", budget,
+               d_inew, budget == 512 ? d_tref512 : d_tref1024);
+      }
+    }
+    // Non-identity shuffled ptab: logical page -> physical page rotation by
+    // 2049 mod 4096 (gcd(2049, 4096) == 1, so a permutation) over d_k1m's 4096
+    // pages, covering cross-page boundaries. A small budget lets every n clear
+    // the pos >= qsa_first gate (n >= budget + 1) and take the radix paths.
+    // Every merged score float is compared bitwise against the production
+    // formula (per-head ref scores + ordered ReLU sum * scale), and the
+    // pos_comb selection against the production rs / 2p selectors.
+    {
+      const int ptab_ns[] = {64, 65, 128, 129, 2048, 9000};
+      const char* ptab_names[] = {"n=64", "n=65", "n=128", "n=129", "n=2048", "n=9000"};
+      const int pbudget = 32;
+      constexpr int NPN = 4096;
+      int* d_ptab;
+      CK(hipMalloc(&d_ptab, NPN * 4));
+      std::vector<int> hptab(NPN);
+      for (int i = 0; i < NPN; i++) hptab[i] = (i + 2049) % NPN;
+      CK(hipMemcpy(d_ptab, hptab.data(), NPN * 4, hipMemcpyHostToDevice));
+      set_budget(pbudget);
+      printf("  -- budget=%d paged non-identity ptab (cross-page n)\n", pbudget);
+      for (int k = 0; k < (int)(sizeof(ptab_ns) / sizeof(ptab_ns[0])); k++) {
+        const int n = ptab_ns[k];
+        const int pos = n * 4 - 1;
+        CK(hipMemcpy(d_pos, &pos, 4, hipMemcpyHostToDevice));
+        k_index_scores_ref<<<(n + 3) / 4, 128>>>(d_q, d_k1m, d_sref, n, d_pos, d_ptab);
+        CK(hipGetLastError());
+        k_index_scores_comb_gs<<<std::min((n + 3) / 4, gsc_cap), 128>>>(
+            d_q, d_k1m, d_sc, d_pos, d_ptab);
+        CK(hipGetLastError());
+        CK(hipMemset(d_inew, 0x7f, 1024 * 4));
+        k_index_select_pos_comb<<<1, 256>>>(d_sc, n, d_inew, 0, ISEL_CAP, d_pos);
+        CK(hipGetLastError());
+        CK(hipMemset(d_tref512, 0x7f, 512 * 4));
+        if (n <= 8192)
+          k_index_select_rs<true><<<1, 256>>>(d_sc, n, d_tref512, 0, d_pos);
+        else
+          k_index_select_2p<<<1, 256>>>(d_sc, n, d_tref512, 0, ISEL_CAP, d_pos);
+        CK(hipGetLastError());
+        CK(hipDeviceSynchronize());
+        std::vector<float> hsr((size_t)n * 4), hsc(n);
+        CK(hipMemcpy(hsr.data(), d_sref, (size_t)n * 4 * 4, hipMemcpyDeviceToHost));
+        CK(hipMemcpy(hsc.data(), d_sc, (size_t)n * 4, hipMemcpyDeviceToHost));
+        int sdiff = 0;
+        size_t sfd = 0;
+        for (int b = 0; b < n; b++) {
+          float s = 0.f;
+          for (int h = 0; h < 4; h++) s += fmaxf(0.f, hsr[(size_t)h * n + b]);
+          s *= 0.08838834764831845f;
+          if (memcmp(&s, &hsc[b], 4)) {
+            if (!sdiff) sfd = (size_t)b;
+            sdiff++;
+          }
+        }
+        printf("  %-32s n=%-7d merged scores %s", ptab_names[k], n,
+               sdiff ? "DIFF" : "identical");
+        if (sdiff) printf(" (%d, first b=%zu)", sdiff, sfd);
+        printf("\n");
+        if (sdiff) g_fail = 1;
+        w1_cmp("paged pos_comb", n, "vs prod rs/2p", pbudget, d_inew, d_tref512);
+      }
+      set_budget(512);
+      CK(hipFree(d_ptab));
+    }
+    // Synthetic tie-heavy combined rows: heavy score ties exercise the rs and
+    // 2p tie paths; cap=64 forces the streaming fallback on n > 8192.
+    const int tie_ns[] = {8192, 8193, 65536, 262144};
+    for (int bi = 0; bi < 2; bi++) {
+      const int budget = bi == 0 ? 512 : 1024;
+      set_budget(budget);
+      printf("  -- budget=%d tie-heavy & cap fallback\n", budget);
+      for (int k = 0; k < (int)(sizeof(tie_ns) / sizeof(tie_ns[0])); k++) {
+        const int n = tie_ns[k];
+        const int pos = n * 4 - 1;
+        std::vector<float> ht(max_n);
+        for (int b = 0; b < n; b++) ht[b] = (float)(rng() % 40) * 0.125f;
+        if (k == 2)  // mostly-zero: ncand in the threshold bin > ISEL_CAP too
+          for (int b = 0; b < n; b++) ht[b] = (rng() % 100 < 99) ? 0.f : (float)(rng() % 7);
+        if (k == 3)  // 1M: heavily quantized duplicates everywhere
+          for (int b = 0; b < n; b++) ht[b] = (float)(rng() % 16) * 0.5f;
+        CK(hipMemcpy(d_sc, ht.data(), (size_t)n * 4, hipMemcpyHostToDevice));
+        CK(hipMemcpy(d_pos, &pos, 4, hipMemcpyHostToDevice));
+        CK(hipMemset(d_inew, 0x7f, 1024 * 4));
+        k_index_select_pos_comb<<<1, 256>>>(d_sc, n, d_inew, 0, ISEL_CAP, d_pos);
+        CK(hipGetLastError());
+        if (n > 8192) {
+          CK(hipMemset(d_in_c64, 0x7f, 1024 * 4));
+          k_index_select_pos_comb<<<1, 256>>>(d_sc, n, d_in_c64, 0, 64, d_pos);
+          CK(hipGetLastError());
+        }
+        CK(hipMemset(d_tref512, 0x7f, 512 * 4));
+        CK(hipMemset(d_tref1024, 0x7f, 1024 * 4));
+        k_index_select_ref<4, 512, true><<<1, 256>>>(d_sc, n, d_tref512, 0, d_pos);
+        k_index_select_ref<8, 1024, true><<<1, 256>>>(d_sc, n, d_tref1024, 0, d_pos);
+        CK(hipGetLastError());
+        CK(hipDeviceSynchronize());
+        char tag[48];
+        snprintf(tag, sizeof tag, "%s n=%d", k == 2 ? "mostly-zero" : (k == 3 ? "1M quant" : "tie"), n);
+        w1_cmp(tag, n, "pos_comb cap=4096", budget,
+               d_inew, budget == 512 ? d_tref512 : d_tref1024);
+        if (n > 8192)
+          w1_cmp(tag, n, "pos_comb cap=64", budget,
+                 d_in_c64, budget == 512 ? d_tref512 : d_tref1024);
+      }
+    }
+    set_budget(512);
+    CK(hipFree(d_sc));
+    CK(hipFree(d_sref));
+    CK(hipFree(d_inew));
+    CK(hipFree(d_in_c64));
+    CK(hipFree(d_nref512));
+    CK(hipFree(d_nref1024));
+    CK(hipFree(d_tref512));
+    CK(hipFree(d_tref1024));
+    CK(hipFree(d_pos));
+    CK(hipFree(d_k1m));
   }
   CK(hipDeviceSynchronize());
   printf(g_fail ? "FAIL\n" : "PASS\n");

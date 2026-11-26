@@ -2114,3 +2114,167 @@ __global__ __launch_bounds__(512) void k_gdnf_pre(
   }
   if (t == 0) atomicExch(cnt, 0);
 }
+
+// [gdn-verify-prep-begin]
+// --- WP3-2: GDN small-batch verify prep, five kernels fused into one.
+// Replaces the spec-verify 5-launch sequence (usnap && cutr == 0 && cl2):
+//   k_gdn_conv_l2n_b + k_convst_snap + k_convst_update + k_gdn_gates +
+//   k_gdn_rowsave  ->  ONE launch <<<11, 256, 0, str>>>.
+// Saves 4 WDDM dispatches per GDN layer per speculation round (36 layers ->
+// 144 fewer launches/round) and touches the ~80 KB qkvb/convst/convb window
+// once instead of 3+ passes.
+//
+// Layout contract (must stay aligned with gdn_b / WP3-3):
+//   - qkvb   [P][10240]  raw conv input (read-only)
+//   - cw     [10240][4]  conv taps, cw[ch*4 + j], j = history offset
+//   - convst [3][10240]  pre-chunk last-3 inputs (oldest first, in/out)
+//   - convb  [P][10240]  conv+silu output, Q/K additionally l2normed
+//   - csnap  per row t: [3][10240] new convst after row t, t-stride csnap_rs
+//   - g48b/beta48b [P][48] gates (in/out, updated in place)
+//   - grow   per row t: [k|v 8192][g48 48][beta 48] = [8288], stride grow_rs
+//   - grid dim3(11, 1): b = 0..9 channel blocks of 1024 channels each, plus
+//     b = 10 = the 48 gates for all rows. 256 threads; thread tid owns the 4
+//     consecutive channels c4 = b*1024 + tid*4 (float4).
+//     b = 0,1 -> Q heads (2x8 x128), warp = one head, l2norm + qscale
+//     b = 2,3 -> K heads (2x8 x128), warp = one head, l2norm
+//     b = 4..9-> V channels, no norm
+//     b = 10  -> gates (k_gdn_gates) + grow gate rows (k_gdn_rowsave)
+//
+// Bit-exactness (0-ULP): the conv+silu and q/k l2norm replay
+// gdn_conv_l2n_body instruction-for-instruction (j tap order, same 32-lane
+// __shfl_down tree, same fp contract(off) around the squares so o.x*o.x is
+// not fused into the first shfl add). The per-row csnap rows equal
+// convst_snap_body (the NEW convst after row t); the final convst write-back
+// equals convst_update_body; block 10 equals k_gdn_gates plus the rowsave
+// gate rows. Each output byte is owned by exactly one thread, so convst can
+// be read into registers at the start and written only at the end with zero
+// cross-block races. P must be <= kGdnPrepFuseMaxP (16) for the row loop.
+__global__ void __launch_bounds__(256)
+    k_gdn_verify_prep(const float* __restrict__ qkvb, const float* __restrict__ cw,
+                      float* __restrict__ convst, float* __restrict__ convb,
+                      float* __restrict__ csnap, size_t csnap_rs,
+                      float* __restrict__ g48b, float* __restrict__ beta48b,
+                      const float* __restrict__ Alog, const float* __restrict__ dtb,
+                      float* __restrict__ grow, size_t grow_rs, int P, float qscale) {
+  constexpr int QKV = 10240;
+  const int tid = threadIdx.x;
+  const int b = blockIdx.x;
+  if (b == 10) {  // gates on the spare CTA: k_gdn_gates + rowsave gate rows
+    if (tid < 48) {
+      const int h = tid;
+      for (int t = 0; t < P; t++) {
+        const float a0 = g48b[(size_t)t * 48 + h];
+        const float b0 = beta48b[(size_t)t * 48 + h];
+        float sp = a0 + dtb[h];
+        sp = sp > 20.f ? sp : log1pf(expf(sp));
+        const float g = -expf(Alog[h]) * sp;
+        const float beta = 1.f / (1.f + expf(-b0));
+        g48b[(size_t)t * 48 + h] = g;
+        beta48b[(size_t)t * 48 + h] = beta;
+        grow[(size_t)t * grow_rs + 8192 + h] = g;
+        grow[(size_t)t * grow_rs + 8240 + h] = beta;
+      }
+    }
+    return;
+  }
+  const int c4 = b * 1024 + tid * 4;  // first of this thread's 4 channels
+  const bool norm = b < 4;            // Q/K heads get the 128-dim l2norm
+  const bool qhead = b < 2;           // Q heads then also get qscale
+  // old convst rows t = -3,-2,-1 (read once, kept in registers)
+  float4 cs0 = *(const float4*)(convst + c4);
+  float4 cs1 = *(const float4*)(convst + QKV + c4);
+  float4 cs2 = *(const float4*)(convst + 2 * QKV + c4);
+  // conv taps for the 4 channels: w[k] = cw[(c4+k)*4 + {x,y,z,w}] = {j0,j1,j2,j3}
+  float4 w0 = *(const float4*)(cw + (size_t)(c4 + 0) * 4);
+  float4 w1 = *(const float4*)(cw + (size_t)(c4 + 1) * 4);
+  float4 w2 = *(const float4*)(cw + (size_t)(c4 + 2) * 4);
+  float4 w3 = *(const float4*)(cw + (size_t)(c4 + 3) * 4);
+  // rolling history: h0,h1,h2 = x[t-3], x[t-2], x[t-1] before row t
+  float4 h0 = cs0, h1 = cs1, h2 = cs2;
+  for (int t = 0; t < P; t++) {
+    const float4 xv = *(const float4*)(qkvb + (size_t)t * QKV + c4);
+    float4 a, m0;
+    {
+#pragma clang fp contract(off)
+      m0.x = w0.x * h0.x;
+      m0.y = w1.x * h0.y;
+      m0.z = w2.x * h0.z;
+      m0.w = w3.x * h0.w;
+    }
+    a.x = fmaf(w0.z, h2.x, fmaf(w0.y, h1.x, fmaf(w0.w, xv.x, m0.x)));
+    a.y = fmaf(w1.z, h2.y, fmaf(w1.y, h1.y, fmaf(w1.w, xv.y, m0.y)));
+    a.z = fmaf(w2.z, h2.z, fmaf(w2.y, h1.z, fmaf(w2.w, xv.z, m0.z)));
+    a.w = fmaf(w3.z, h2.w, fmaf(w3.y, h1.w, fmaf(w3.w, xv.w, m0.w)));
+    float4 o;
+    o.x = a.x / (1.f + expf(-a.x));
+    o.y = a.y / (1.f + expf(-a.y));
+    o.z = a.z / (1.f + expf(-a.z));
+    o.w = a.w / (1.f + expf(-a.w));
+    if (norm) {  // one 128-dim head per warp; same shfl tree as gdn_conv_l2n_body
+#pragma clang fp contract(off)
+      float s0 = o.x * o.x, s1 = o.y * o.y;
+      float s2 = o.z * o.z, s3 = o.w * o.w;
+#pragma unroll
+      for (int d = 16; d >= 1; d >>= 1) {
+        s0 = s0 + __shfl_down(s0, d, 32);
+        s1 = s1 + __shfl_down(s1, d, 32);
+        s2 = s2 + __shfl_down(s2, d, 32);
+        s3 = s3 + __shfl_down(s3, d, 32);
+      }
+      float tot = (s0 + s2) + (s1 + s3);
+      tot = __shfl(tot, 0, 32);
+      const float inv = rsqrtf(tot + 1e-6f);
+      if (qhead) {
+        o.x = o.x * inv * qscale;
+        o.y = o.y * inv * qscale;
+        o.z = o.z * inv * qscale;
+        o.w = o.w * inv * qscale;
+      } else {
+        o.x = o.x * inv;
+        o.y = o.y * inv;
+        o.z = o.z * inv;
+        o.w = o.w * inv;
+      }
+    }
+    *(float4*)(convb + (size_t)t * QKV + c4) = o;
+    if (b >= 2)  // k/v part of the replay row (k_gdn_rowsave offset (c-2048))
+      *(float4*)(grow + (size_t)t * grow_rs + (c4 - 2048)) = o;
+    // convst snapshot after row t (convst_snap_body: NEW state = x[t-2..t]):
+    //   row0 = x[t-2]  (t>=2) else old row 1 (t==0) / old row 2 (t==1)
+    //   row1 = x[t-1]  (t>=1) else old row 2
+    //   row2 = x[t]
+    const float4 sn0 = (t >= 2) ? h1 : (t == 1 ? cs2 : cs1);
+    const float4 sn1 = (t >= 1) ? h2 : cs2;
+    *(float4*)(csnap + (size_t)t * csnap_rs + c4) = sn0;
+    *(float4*)(csnap + (size_t)t * csnap_rs + QKV + c4) = sn1;
+    *(float4*)(csnap + (size_t)t * csnap_rs + 2 * QKV + c4) = xv;
+    h0 = h1;
+    h1 = h2;
+    h2 = xv;
+  }
+  // final convst write-back (convst_update_body), all from registers
+  const float4 n0 = (P >= 3) ? h0 : (P == 2 ? cs2 : cs1);
+  const float4 n1 = (P >= 2) ? h1 : cs2;
+  const float4 n2 = h2;
+  *(float4*)(convst + c4) = n0;
+  *(float4*)(convst + QKV + c4) = n1;
+  *(float4*)(convst + 2 * QKV + c4) = n2;
+}
+
+static constexpr int kGdnPrepFuseMaxP = 16;
+// Launch the fused verify-prep kernel. Contract with WP3-3: only call when the
+// eager path would run the 5-kernel sequence (usnap && cutr == 0 && cl2) with
+// P in [1, kGdnPrepFuseMaxP] (production speculation uses P = 2..9). The call
+// is a no-op for an out-of-range P so the caller must never rely on it there.
+static inline void gdn_verify_prep_launch(
+    const float* qkvb, const float* cw, float* convst, float* convb,
+    float* csnap_gi, size_t csnap_rs,
+    float* g48b, float* beta48b, const float* Alog, const float* dtb,
+    float* grow_gi, size_t grow_rs,
+    int P, float qscale, hipStream_t str) {
+  if (P < 1 || P > kGdnPrepFuseMaxP) return;
+  k_gdn_verify_prep<<<11, 256, 0, str>>>(
+      qkvb, cw, convst, convb, csnap_gi, csnap_rs, g48b, beta48b, Alog, dtb,
+      grow_gi, grow_rs, P, qscale);
+}
+// [gdn-verify-prep-end]

@@ -949,12 +949,15 @@ __global__ void k_gdn_conv(const float* __restrict__ cur, const float* __restric
   out[ch] = a * sg;
 }
 
-// --- GDN recurrence, one block per v-head (128 threads).
+// --- GDN recurrence, one block per v-head (512 threads), LDS two-pass form.
+// Retained as k_gdn_step_lds for fallback, bitwise comparison and ktest
+// reference; k_gdn_step (below) is the register-resident replacement, which
+// must stay arithmetic-identical to this body for the standard geometry.
 // S layout: [h][j(128 k)][i(128 v)] row-major. q,k already l2normed; q prescaled.
-__global__ void k_gdn_step(const float* __restrict__ q, const float* __restrict__ k,
-                           const float* __restrict__ v, const float* __restrict__ g,
-                           const float* __restrict__ beta, float* __restrict__ S,
-                           float* __restrict__ out, int dk, int dv, int hv, int hk) {
+__global__ void k_gdn_step_lds(const float* __restrict__ q, const float* __restrict__ k,
+                               const float* v, const float* __restrict__ g,
+                               const float* __restrict__ beta, float* __restrict__ S,
+                               float* out, int dk, int dv, int hv, int hk) {
   int h = blockIdx.x;
   int group = hv / hk;
   const float* kh = k + (h / group) * dk;
@@ -1129,6 +1132,24 @@ __device__ __forceinline__ void gdn_rec_body(const int h, const float* qb, const
 #pragma unroll
     for (int j = 0; j < 32; ++j) Sh[(j0 + j) * 128 + i] = state[j];
   }
+}
+// Single-step register-resident form of k_gdn_step_lds for the standard G2
+// geometry (dk == 128 && dv == 128 && hv == 48 && hk == 16) launched
+// <<<48, 512>>>. Zero __shared__ memory, so it stays graph-capture friendly
+// (G1/G2) and keeps full occupancy; each column i lives in 4 adjacent lanes
+// of one warp, so the four j-chunk reductions use only __shfl_sync.
+// out may alias v (the caller passes vp as out in place): all 4 lanes of
+// column i read v[h*128+i] before the first shfl and jc==0 stores
+// ob[h*128+i] only after the second shfl, all within the same warp.
+// v and out omit __restrict__ on purpose: they alias (out == v) in the
+// production call and in the verify tests, matching gdn_rec_body / k_gdn_verify.
+__global__ void k_gdn_step(const float* __restrict__ q, const float* __restrict__ k,
+                           const float* v, const float* __restrict__ g,
+                           const float* __restrict__ beta, float* __restrict__ S,
+                           float* out, int dk, int dv, int hv, int hk) {
+  (void)dk; (void)dv;  // interface kept for the 11-arg launch signature
+  (void)hv; (void)hk;  // standard geometry only; k_gdn_step_lds is the fallback
+  gdn_rec_body<true, true>(blockIdx.x, q, k, v, 0, g, beta, 48, S, out, 1);
 }
 // qkv-row form of the body (rows of [q 2048 | k 2048 | v 6144], stride).
 template <bool kOut, bool kWs>
@@ -1782,7 +1803,17 @@ __global__ void k_moe_sort_slots(const int* __restrict__ ids, int P, int k,
 // v3 (decode GEMV governance): cb in LDS + 2 rows per warp; bit-exact vs the
 // original (same per-lane fma order and reduction). Grid must now cover
 // nslots * ceil(rows_per/2) warps, not nslots * rows_per.
-template <int GSH = 0>
+// dtype 23 (i4r) experts: g_i4r_cb[nib] == (float)((int)nib - 8), so the
+// LinearI4R path decodes the codebook in registers: zero LDS reads, no barrier.
+struct I4rEmpty {};
+template <bool B, class T, class F> struct i4r_storage_sel { using type = F; };
+template <class T, class F> struct i4r_storage_sel<true, T, F> {
+  using type = T;
+};
+__device__ __forceinline__ float q4_i4r_val(uint32_t nib) {
+  return (float)((int)(nib & 0xfu) - 8);
+}
+template <int GSH = 0, bool LinearI4R = false>
 __global__ void k_q4cp_gemv_gg(const uint8_t* __restrict__ codes,
                                const uint8_t* __restrict__ scales,
                                const float* __restrict__ cb,
@@ -1791,9 +1822,12 @@ __global__ void k_q4cp_gemv_gg(const uint8_t* __restrict__ codes,
                                uint64_t cols, uint64_t scale_stride, int nslots,
                                uint64_t x_stride, int id_stride, int kpt,
                                const int* __restrict__ slot_order = nullptr) {
-  __shared__ float cbf[16];
-  if (threadIdx.x < 16) cbf[threadIdx.x] = cb[threadIdx.x];
-  __syncthreads();
+  __shared__ typename i4r_storage_sel<LinearI4R, I4rEmpty, float[16]>::type cbf_storage;
+  float* const cbf = reinterpret_cast<float*>(&cbf_storage);
+  if constexpr (!LinearI4R) {
+    if (threadIdx.x < 16) cbf[threadIdx.x] = cb[threadIdx.x];
+    __syncthreads();
+  }
   uint64_t pairs_per_slot = (rows_per + 1) / 2;
   uint64_t gw = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   if (gw >= (uint64_t)nslots * pairs_per_slot) return;
@@ -1835,8 +1869,8 @@ __global__ void k_q4cp_gemv_gg(const uint8_t* __restrict__ codes,
       uint32_t v0 = w0[i], v1 = w1[i];
 #pragma unroll
       for (int j = 0; j < 8; j++) {
-        a0 += cbf[v0 & 0xf] * xv[i * 8 + j];
-        a1 += cbf[v1 & 0xf] * xv[i * 8 + j];
+        a0 += (LinearI4R ? q4_i4r_val(v0) : cbf[v0 & 0xf]) * xv[i * 8 + j];
+        a1 += (LinearI4R ? q4_i4r_val(v1) : cbf[v1 & 0xf]) * xv[i * 8 + j];
         v0 >>= 4; v1 >>= 4;
       }
     }
@@ -1959,7 +1993,7 @@ __global__ __launch_bounds__(256) void k_moe_group2(const int* __restrict__ ids,
 // grid (ceil(pairs/16), max groups); block-uniform group -> dead groups exit as
 // whole blocks. Warp = rows (2rp, 2rp+1) of expert gexp[g] for up to TM slots
 // at a time (more slots: another pass over the same rows).
-template <int GSH, int TM>
+template <int GSH, int TM, bool LinearI4R = false>
 __global__ __launch_bounds__(512) void k_q4cp_gemv_ggx(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     const float* __restrict__ cb, const float* __restrict__ x, float* __restrict__ y,
@@ -1968,9 +2002,12 @@ __global__ __launch_bounds__(512) void k_q4cp_gemv_ggx(
     const int* __restrict__ ngrp) {
   const int g = blockIdx.y;
   if (g >= *ngrp) return;
-  __shared__ float cbf[16];
-  if (threadIdx.x < 16) cbf[threadIdx.x] = cb[threadIdx.x];
-  __syncthreads();
+  __shared__ typename i4r_storage_sel<LinearI4R, I4rEmpty, float[16]>::type cbf_storage;
+  float* const cbf = reinterpret_cast<float*>(&cbf_storage);
+  if constexpr (!LinearI4R) {
+    if (threadIdx.x < 16) cbf[threadIdx.x] = cb[threadIdx.x];
+    __syncthreads();
+  }
   const uint64_t pairs_per_slot = (rows_per + 1) / 2;
   const uint64_t rp = (uint64_t)blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   if (rp >= pairs_per_slot) return;
@@ -2011,8 +2048,8 @@ __global__ __launch_bounds__(512) void k_q4cp_gemv_ggx(
         uint32_t v0 = w0[i], v1 = w1[i];
 #pragma unroll
         for (int j = 0; j < 8; j++) {
-          c0[j] = cbf[v0 & 0xf];
-          c1[j] = cbf[v1 & 0xf];
+          c0[j] = LinearI4R ? q4_i4r_val(v0) : cbf[v0 & 0xf];
+          c1[j] = LinearI4R ? q4_i4r_val(v1) : cbf[v1 & 0xf];
           v0 >>= 4;
           v1 >>= 4;
         }
@@ -2117,7 +2154,7 @@ __global__ void k_moe_pair_slots(const int* __restrict__ ids, int P, int k,
 // close to the single-slot kernel. The grid stays sized for the worst case
 // (P*kpt groups) so it can live in a captured decode graph; warps above *ngrp
 // exit immediately, which is where the saving comes from.
-template <int GSH = 0>
+template <int GSH = 0, bool LinearI4R = false>
 __global__ void k_q4cp_gemv_gg2(const uint8_t* __restrict__ codes,
                                 const uint8_t* __restrict__ scales,
                                 const float* __restrict__ cb,
@@ -2128,9 +2165,12 @@ __global__ void k_q4cp_gemv_gg2(const uint8_t* __restrict__ codes,
                                 const int* __restrict__ pa,
                                 const int* __restrict__ pb,
                                 const int* __restrict__ ngrp) {
-  __shared__ float cbf[16];
-  if (threadIdx.x < 16) cbf[threadIdx.x] = cb[threadIdx.x];
-  __syncthreads();
+  __shared__ typename i4r_storage_sel<LinearI4R, I4rEmpty, float[16]>::type cbf_storage;
+  float* const cbf = reinterpret_cast<float*>(&cbf_storage);
+  if constexpr (!LinearI4R) {
+    if (threadIdx.x < 16) cbf[threadIdx.x] = cb[threadIdx.x];
+    __syncthreads();
+  }
   uint64_t pairs_per_slot = (rows_per + 1) / 2;
   uint64_t gw = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   int grp = (int)(gw / pairs_per_slot);
@@ -2181,7 +2221,8 @@ __global__ void k_q4cp_gemv_gg2(const uint8_t* __restrict__ codes,
       uint32_t v0 = w0[i], v1 = w1[i];
 #pragma unroll
       for (int j = 0; j < 8; j++) {
-        const float c0 = cbf[v0 & 0xf], c1 = cbf[v1 & 0xf];
+        const float c0 = LinearI4R ? q4_i4r_val(v0) : cbf[v0 & 0xf],
+                    c1 = LinearI4R ? q4_i4r_val(v1) : cbf[v1 & 0xf];
         a0a += c0 * xa[j];
         a1a += c1 * xa[j];
         if (has_b) {
@@ -2231,7 +2272,7 @@ __global__ void k_silu_mul_g(const float* __restrict__ guv, float* __restrict__ 
 // per-row math bit-exact vs the LPW=32 original on wave32 (the atomicAdd set
 // per output element is unchanged). Grid must cover nslots*ceil(rows_per/2)
 // warps.
-template <int GSH = 0>
+template <int GSH = 0, bool LinearI4R = false>
 __global__ void k_q4cp_gemv_gd(const uint8_t* __restrict__ codes,
                                const uint8_t* __restrict__ scales,
                                const float* __restrict__ cb,
@@ -2240,9 +2281,12 @@ __global__ void k_q4cp_gemv_gd(const uint8_t* __restrict__ codes,
                                uint64_t rows_per, uint64_t cols, uint64_t scale_stride,
                                uint64_t x_stride, int nslots, int id_stride,
                                uint64_t acc_stride, int kpt) {
-  __shared__ float cbf[16];
-  if (threadIdx.x < 16) cbf[threadIdx.x] = cb[threadIdx.x];
-  __syncthreads();
+  __shared__ typename i4r_storage_sel<LinearI4R, I4rEmpty, float[16]>::type cbf_storage;
+  float* const cbf = reinterpret_cast<float*>(&cbf_storage);
+  if constexpr (!LinearI4R) {
+    if (threadIdx.x < 16) cbf[threadIdx.x] = cb[threadIdx.x];
+    __syncthreads();
+  }
   uint64_t pairs_per_slot = (rows_per + 1) / 2;
   int lane = threadIdx.x % warpSize;
   uint64_t gw = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
@@ -2283,8 +2327,8 @@ __global__ void k_q4cp_gemv_gd(const uint8_t* __restrict__ codes,
       uint32_t v0 = w0[i], v1 = w1[i];
 #pragma unroll
       for (int j = 0; j < 8; j++) {
-        a0 += cbf[v0 & 0xf] * xv[i * 8 + j];
-        a1 += cbf[v1 & 0xf] * xv[i * 8 + j];
+        a0 += (LinearI4R ? q4_i4r_val(v0) : cbf[v0 & 0xf]) * xv[i * 8 + j];
+        a1 += (LinearI4R ? q4_i4r_val(v1) : cbf[v1 & 0xf]) * xv[i * 8 + j];
         v0 >>= 4; v1 >>= 4;
       }
     }
@@ -2306,7 +2350,7 @@ __global__ void k_q4cp_gemv_gd(const uint8_t* __restrict__ codes,
 // all top-10 expert partials in registers. Two 16-lane subgroups avoid the
 // 12 idle lanes of the K=640 full-wave mapping and eliminate atomic output
 // accumulation. This is intentionally limited to topk=10 by the host route.
-template <int KPT, int GSH = 0>
+template <int KPT, int GSH = 0, bool LinearI4R = false>
 __global__ void k_q4cp_gemv_gd_topk_h16(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     const float* __restrict__ cb, const float* __restrict__ xs,
@@ -2314,9 +2358,12 @@ __global__ void k_q4cp_gemv_gd_topk_h16(
     const float* __restrict__ ws, uint64_t rows_per, uint64_t cols,
     uint64_t scale_stride, uint64_t x_stride, int P, int id_stride,
     uint64_t out_stride) {
-  __shared__ float cbf[16];
-  if (threadIdx.x < 16) cbf[threadIdx.x] = cb[threadIdx.x];
-  __syncthreads();
+  __shared__ typename i4r_storage_sel<LinearI4R, I4rEmpty, float[16]>::type cbf_storage;
+  float* const cbf = reinterpret_cast<float*>(&cbf_storage);
+  if constexpr (!LinearI4R) {
+    if (threadIdx.x < 16) cbf[threadIdx.x] = cb[threadIdx.x];
+    __syncthreads();
+  }
   uint64_t row_pairs = (rows_per + 1) / 2;
   uint64_t gw =
       blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
@@ -2354,7 +2401,7 @@ __global__ void k_q4cp_gemv_gd_topk_h16(
         uint32_t v = w[i];
 #pragma unroll
         for (int j = 0; j < 8; j++) {
-          a += cbf[v & 0xf] * xv[i * 8 + j];
+          a += (LinearI4R ? q4_i4r_val(v) : cbf[v & 0xf]) * xv[i * 8 + j];
           v >>= 4;
         }
       }
@@ -2370,6 +2417,161 @@ __global__ void k_q4cp_gemv_gd_topk_h16(
 #pragma unroll
     for (int s = 0; s < KPT; s++) y += ws[tok * id_stride + s] * acc[s];
     out[(size_t)tok * out_stride + r] = y;
+  }
+}
+
+// WP2-1 dedup down projection: the grouped k_q4cp_gemv_gdx_h16 keeps the exact
+// 16-lane half-warp map and per-slot fma/reduction order of
+// k_q4cp_gemv_gd_topk_h16 (bit-identical per slot), but only reads the weight
+// row + scale once and serves every slot that routed to the group's expert
+// (dedup of a P-row verify). It writes the unweighted slot partials into
+// y_part[slot * rows_per + r]; the weighted sum, the v2 rotation and the
+// optional shared-expert add are fused into k_moe_gdx_reduce_rot_sg. cols/32
+// groups must fit the 16 lanes (down_proj: cols = 640 -> 20).
+template <int GSH, int TM>
+__global__ __launch_bounds__(512) void k_q4cp_gemv_gdx_h16(
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    const float* __restrict__ cb, const float* __restrict__ xs,
+    float* __restrict__ y_part, uint64_t rows_per, uint64_t cols,
+    uint64_t scale_stride, uint64_t x_stride,
+    const int* __restrict__ gexp, const int* __restrict__ gnum,
+    const int* __restrict__ gsl, const int* __restrict__ ngrp) {
+  const int g = blockIdx.y;
+  if (g >= *ngrp) return;
+  __shared__ float cbf[16];
+  if (threadIdx.x < 16) cbf[threadIdx.x] = cb[threadIdx.x];
+  __syncthreads();
+  const uint64_t rp =
+      (uint64_t)blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  const int half = (threadIdx.x % warpSize) / 16;
+  const int lane = threadIdx.x & 15;
+  const uint64_t r = rp * 2 + half;
+  if (rp * 2 >= rows_per) return;  // whole pair out of range
+  // Odd rows_per leaves only the upper half of the last pair out of range.
+  // Keep that half alive through the shuffle with row_ok == false so every
+  // lane named by the ~0ull mask reaches __shfl_down_sync (no divergence).
+  const bool row_ok = (r < rows_per);
+  const uint64_t row = (uint64_t)gexp[g] * rows_per + r;
+  const uint8_t* rc = codes + row * (cols / 2);
+  const uint8_t* rs = scales + row * scale_stride;
+  const int ns = gnum[g];
+  const int* sl = gsl + g * 16;
+  for (int b0 = 0; b0 < ns; b0 += TM) {
+    const int nb = min(TM, ns - b0);
+    float acc[TM];
+#pragma unroll
+    for (int q = 0; q < TM; q++) acc[q] = 0.f;
+    if (row_ok) {
+      for (uint64_t gi = lane; gi < cols / 32; gi += 16) {
+        const uint4 pk = *(const uint4*)(rc + gi * 16);
+        const float sc = __half2float(*(const __half*)(rs + (gi >> GSH) * 2));
+        const uint32_t w[4] = {pk.x, pk.y, pk.z, pk.w};
+        float cv[32];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+          for (int j = 0; j < 8; j++)
+            cv[i * 8 + j] = cbf[(w[i] >> (4 * j)) & 0xf];
+        float a[TM];
+#pragma unroll
+        for (int q = 0; q < TM; q++) a[q] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+#pragma unroll
+          for (int q = 0; q < TM; q++) {
+            if (q >= nb) continue;
+            const int s_idx = sl[b0 + q];
+            const float* xg = xs + (size_t)s_idx * x_stride + gi * 32 + i * 8;
+            const float4 t0 = *(const float4*)xg;
+            const float4 t1 = *(const float4*)(xg + 4);
+            const float xv[8] = {t0.x, t0.y, t0.z, t0.w, t1.x, t1.y, t1.z, t1.w};
+#pragma unroll
+            for (int j = 0; j < 8; j++) a[q] += cv[i * 8 + j] * xv[j];
+          }
+        }
+#pragma unroll
+        for (int q = 0; q < TM; q++)
+          if (q < nb) acc[q] += a[q] * sc;
+      }
+    }
+#pragma unroll
+    for (int q = 0; q < TM; q++) {
+      if (q >= nb) continue;
+      for (int off = 8; off > 0; off >>= 1)
+        acc[q] += __shfl_down_sync(~0ull, acc[q], off, 16);
+    }
+    if (row_ok && lane == 0) {
+#pragma unroll
+      for (int q = 0; q < TM; q++) {
+        if (q >= nb) continue;
+        const int s_idx = sl[b0 + q];
+        y_part[(size_t)s_idx * rows_per + r] = acc[q];
+      }
+    }
+  }
+}
+
+// hvgdx: self-contained wave32 128-element Hadamard + 1/sqrt(128), because
+// 20_kernels_gemv.inc is included before 27/28_kernels_hgn_v2.inc (which
+// provide the hv2 helpers) in qwenox.cpp. Code is identical to hv2::fwht128.
+namespace hvgdx {
+constexpr float kRs128 = 0.0883883476483184405f;  // 1 / sqrt(128)
+
+__device__ __forceinline__ void fwht128(float& v0, float& v1, float& v2,
+                                        float& v3, int lane) {
+#pragma unroll
+  for (int s = 1; s < 32; s <<= 1) {
+    const float p0 = __shfl_xor(v0, s, 32), p1 = __shfl_xor(v1, s, 32);
+    const float p2 = __shfl_xor(v2, s, 32), p3 = __shfl_xor(v3, s, 32);
+    const bool hi = (lane & s) != 0;
+    v0 = hi ? p0 - v0 : v0 + p0;
+    v1 = hi ? p1 - v1 : v1 + p1;
+    v2 = hi ? p2 - v2 : v2 + p2;
+    v3 = hi ? p3 - v3 : v3 + p3;
+  }
+  const float a = v0 + v1, b = v0 - v1, c = v2 + v3, d = v2 - v3;  // stride 32
+  v0 = a + c;  // stride 64
+  v2 = a - c;
+  v1 = b + d;
+  v3 = b - d;
+}
+}  // namespace hvgdx
+
+// Fused tail of the dedup down projection: weighted slot sum (bit-identical to
+// k_q4cp_gemv_gd_topk_h16's lane-0 epilogue) + k_v2_rot<float, false>
+// (pre = nullptr, post = svh) + optional shared-expert add exactly like
+// k_axpy_sg. One wave32 per (token, 128 block), 4 elems/thread and the same
+// grid as v2_rot. Writes out[tok * d + r].
+template <int KPT>
+__global__ __launch_bounds__(256) void k_moe_gdx_reduce_rot_sg(
+    const float* __restrict__ y_part, const float* __restrict__ topw,
+    int w_stride, const float* __restrict__ svh,
+    const float* __restrict__ se_ey, const float* __restrict__ se_sg,
+    float* out, int P, int d) {
+  const int lane = threadIdx.x & 31;
+  const int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int nb = d >> 7;
+  if (gw >= P * nb) return;
+  const int t = gw / nb, b = gw - t * nb;
+  const int l0 = b * 128;
+  float v[4];
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const int r = l0 + j * 32 + lane;
+    float y = 0.f;
+#pragma unroll
+    for (int s = 0; s < KPT; s++)
+      y += topw[(size_t)t * w_stride + s] * y_part[((size_t)t * KPT + s) * d + r];
+    v[j] = y * 1.f;  // k_v2_rot pre == nullptr
+  }
+  hvgdx::fwht128(v[0], v[1], v[2], v[3], lane);
+  const float sgt = (se_ey && se_sg) ? 1.f / (1.f + expf(-se_sg[t])) : 0.f;
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const int r = l0 + j * 32 + lane;
+    float o = v[j] * hvgdx::kRs128 * (svh ? svh[r] : 1.f);
+    if (se_ey && se_sg) o += sgt * se_ey[(size_t)t * d + r];
+    out[(size_t)t * d + r] = o;
   }
 }
 

@@ -740,7 +740,8 @@ __device__ __forceinline__ unsigned isel_kth(int cnt, int K, Get get, unsigned* 
 template <class ST = float>
 __global__ void __launch_bounds__(256)
 k_index_select_2p(const ST* __restrict__ scores, int stride,
-                  int* __restrict__ selected, int first, int cap = ISEL_CAP) {
+                  int* __restrict__ selected, int first, int cap = ISEL_CAP,
+                  const int* __restrict__ pos = nullptr) {
   __shared__ unsigned big[ISEL_BINS];  // pass 1 histogram; then cand bits | cand ids
   __shared__ int sel[INDEX_BUDGET];
   __shared__ unsigned h256[256];
@@ -748,7 +749,7 @@ k_index_select_2p(const ST* __restrict__ scores, int stride,
   __shared__ unsigned shr_cnt[8], shr_eq[8];
   __shared__ int sh[2];
   __shared__ int s_nsel, s_ncand, s_eq;
-  const int q = blockIdx.x, t = first + q, n = (t + 1) / 4;
+  const int q = blockIdx.x, t = pos ? *pos : first + q, n = (t + 1) / 4;
   const int tid = threadIdx.x;
   if (n <= g_index_budget_d) {
     for (int i = tid; i < g_index_budget_d; i += 256)
@@ -891,6 +892,275 @@ k_index_select_2p(const ST* __restrict__ scores, int stride,
     unsigned v[8];
 #pragma unroll
     for (int k = 0; k < 8; k++) v[k] = b0 + 256 * k < n ? isel_bits(row[b0 + 256 * k]) : 0u;
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+      const int b = b0 + 256 * k;
+      const unsigned bin = isel_bin(v[k]);
+      if (b >= n) continue;
+      if (bin > T) {
+        sel[atomicAdd(&s_nsel, 1)] = b;
+      } else if (bin == T) {
+        const int i = atomicAdd(&s_ncand, 1);
+        cbits[i] = v[k];
+        cid[i] = b;
+      }
+    }
+  }
+  __syncthreads();
+  // ---- exact s* among the candidates
+  int gt2;
+  const unsigned sstar = isel_kth(
+      ncand, g_index_budget_d - cnt_gt, [&](int i, unsigned& k) { k = cbits[i]; return true; },
+      h256, sh, wsum, gt2);
+  const int need = g_index_budget_d - cnt_gt - gt2;  // >= 1 slots for ties at s*
+  for (int i = tid; i < ncand; i += 256)
+    if (cbits[i] == sstar) atomicAdd(&s_eq, 1);
+  __syncthreads();
+  const int E = s_eq;
+  unsigned idk = 0u;  // eq ids with ~id >= idk are taken (all when E == need)
+  if (E > need) {
+    int g;
+    idk = isel_kth(
+        ncand, need,
+        [&](int i, unsigned& k) { k = ~(unsigned)cid[i]; return cbits[i] == sstar; },
+        h256, sh, wsum, g);
+  }
+  for (int i = tid; i < ncand; i += 256) {
+    const unsigned bits = cbits[i];
+    if (bits > sstar || (bits == sstar && ~(unsigned)cid[i] >= idk))
+      sel[atomicAdd(&s_nsel, 1)] = cid[i];
+  }
+  __syncthreads();
+  // ---- ascending ids: bitonic sort of the selected (distinct) ids
+#pragma unroll 1
+  for (int k = 2; k <= g_index_budget_d; k <<= 1) {
+#pragma unroll 1
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      for (int c = tid; c < g_index_budget_d / 2; c += 256) {
+        const int i = (c / j) * 2 * j + (c % j), p = i + j;
+        const int a = sel[i], b = sel[p];
+        if ((a > b) == ((i & k) == 0)) {
+          sel[i] = b;
+          sel[p] = a;
+        }
+      }
+      __syncthreads();
+    }
+  }
+  for (int i = tid; i < g_index_budget_d; i += 256)
+    selected[(size_t)q * g_index_budget_d + i] = sel[i];
+}
+
+// ---------------------------------------------------------------------------
+// k_index_select_pos_comb: single-query combined-score selector for the decode
+// hot path. The block reads t = *pos (a device scalar) and routes to the exact
+// same algorithm the engine already runs for that n, so the output is
+// bit-identical to k_index_select<4, 512, true> / k_index_select<8, 1024, true>
+// for every n (score desc, ties -> smaller block id, ids ascending;
+// n <= g_index_budget_d -> 0..n-1 then -1):
+//   n <= g_index_budget_d        : direct fill (same fast path as rs / stream)
+//   budget < n <= 8192           : k_index_select_rs<true, float> single-byte
+//                                  MSD radix passes over the LDS row cache
+//   n > 8192                     : k_index_select_2p<float> 13-bit histogram
+//                                  two-pass path (ncand > cap streams back).
+// sbuf[8192] and big[8192] share LDS through a union (exclusive branches), so
+// the CTA total is 39040 B (< 48 KiB) and fits the gfx1151 64 KiB limit.
+__global__ void __launch_bounds__(256)
+k_index_select_pos_comb(const float* __restrict__ scores, int stride,
+                        int* __restrict__ selected, int first, int cap = ISEL_CAP,
+                        const int* __restrict__ pos = nullptr) {
+  __shared__ union {
+    float sbuf[8192];         // rs path: combined-score row cache
+    unsigned big[ISEL_BINS];  // 2p path: 13-bit histogram / candidates
+  } mem;
+  __shared__ int sel[INDEX_BUDGET];
+  __shared__ unsigned h256[256];
+  __shared__ unsigned hist[256];
+  __shared__ unsigned wsum[8];
+  __shared__ unsigned shr_cnt[8], shr_eq[8];
+  __shared__ int sh[2];
+  __shared__ int s_passcnt, s_passbyte, s_cntgt;
+  __shared__ int s_nsel, s_ncand, s_eq;
+  const int q = blockIdx.x, t = pos ? *pos : first + q, n = (t + 1) / 4;
+  const int tid = threadIdx.x;
+  if (n <= g_index_budget_d) {
+    for (int i = tid; i < g_index_budget_d; i += 256)
+      selected[(size_t)q * g_index_budget_d + i] = i < n ? i : -1;
+    return;
+  }
+  const float* row = scores + (size_t)q * stride;
+  if (n <= 8192) {
+    // ---- k_index_select_rs<true, float> path: row cache + 4 single-byte
+    // MSD radix passes, then one ascending-b emit scan.
+    float* const sbuf = mem.sbuf;
+    hist[tid] = 0;
+    __syncthreads();
+    for (int b = tid; b < n; b += 256) {
+      const float s = scores[(size_t)q * stride + b];
+      sbuf[b] = s;
+      atomicAdd(&hist[__float_as_uint(s) >> 24], 1u);
+    }
+    __syncthreads();
+    unsigned prefix = 0;
+    int K = g_index_budget_d;
+    if (tid == 0) s_cntgt = 0;
+    for (int p = 0; p < 4; p++) {
+      const int shift = (3 - p) * 8;
+      if (p) {
+        __syncthreads();  // hist reuse
+        hist[tid] = 0;
+        __syncthreads();
+        for (int b = tid; b < n; b += 256) {
+          const unsigned bits = __float_as_uint(sbuf[b]);
+          if ((bits >> (shift + 8)) == prefix)
+            atomicAdd(&hist[(bits >> shift) & 0xffu], 1u);
+        }
+        __syncthreads();
+      }
+      if (tid == 0) {
+        int acc = 0, chosen = 255;
+        for (int i = 255; i >= 0; i--) {
+          const int c = (int)hist[i];
+          if (acc + c >= K) {
+            chosen = i;
+            break;
+          }
+          acc += c;
+        }
+        s_passcnt = acc;
+        s_passbyte = chosen;
+      }
+      __syncthreads();
+      K -= s_passcnt;
+      if (tid == 0) s_cntgt += s_passcnt;
+      prefix = (prefix << 8) | (unsigned)s_passbyte;
+      __syncthreads();
+    }
+    const unsigned sstar = prefix;
+    const int cnt_gt = s_cntgt;  // < g_index_budget_d by construction
+    const int need = g_index_budget_d - cnt_gt;  // tie slots taken by smallest ids
+    int outbase = 0, eqbase = 0;
+    const int lane = tid % warpSize, w = tid / warpSize, nw = 256 / warpSize;
+#pragma unroll 1
+    for (int c0 = 0; c0 < n; c0 += 256) {
+      const int b = c0 + tid;
+      unsigned bits = b < n ? __float_as_uint(sbuf[b]) : 0u;
+      bool gt = b < n && bits > sstar;
+      bool eq = b < n && bits == sstar;
+      unsigned long long bal_eq = __ballot_sync(~0ull, eq);
+      int eq_pre = __popcll(bal_eq & (lane ? (~0ull) >> (64 - lane) : 0ull));
+      if (lane == 0) shr_eq[w] = __popcll(bal_eq);
+      __syncthreads();
+      int eq_woff = 0;
+      for (int i = 0; i < nw; i++) eq_woff += i < w ? (int)shr_eq[i] : 0;
+      bool sel = gt || (eq && eqbase + eq_woff + eq_pre < need);
+      unsigned long long bal_sel = __ballot_sync(~0ull, sel);
+      if (lane == 0) shr_cnt[w] = __popcll(bal_sel);
+      __syncthreads();
+      int woff = 0, wtot = 0, eqtot = 0;
+      for (int i = 0; i < nw; i++) {
+        int c = (int)shr_cnt[i];
+        woff += i < w ? c : 0;
+        wtot += c;
+        eqtot += (int)shr_eq[i];
+      }
+      if (sel)
+        selected[(size_t)q * g_index_budget_d + outbase + woff +
+                 __popcll(bal_sel & (lane ? (~0ull) >> (64 - lane) : 0ull))] = b;
+      outbase += wtot;
+      eqbase = min(eqbase + eqtot, need);
+      __syncthreads();  // shr reuse
+    }
+    return;
+  }
+  // ---- k_index_select_2p<float> path: 13-bit histogram, two global passes.
+  unsigned* const big = mem.big;
+  cap = min(cap, ISEL_CAP);
+  for (int i = tid; i < ISEL_BINS; i += 256) big[i] = 0;
+  if (tid == 0) s_nsel = s_ncand = s_eq = 0;
+  __syncthreads();
+  // pass 1: top-13-bit histogram (bit 31 is 0 -> 8192 bins)
+  for (int b0 = tid; b0 < n; b0 += 256 * 8) {
+    unsigned v[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) v[k] = b0 + 256 * k < n ? __float_as_uint(row[b0 + 256 * k]) : 0u;
+#pragma unroll
+    for (int k = 0; k < 8; k++)
+      if (b0 + 256 * k < n) atomicAdd(&big[isel_bin(v[k])], 1u);
+  }
+  __syncthreads();
+  isel_find_desc<ISEL_BINS / 256>(big, g_index_budget_d, sh, wsum);
+  const int cnt_gt = sh[0];
+  const unsigned T = (unsigned)sh[1];
+  const int ncand = (int)big[T];
+  __syncthreads();  // everyone has big[T] before the candidates overwrite big
+  if (ncand > cap) {
+    // ---- fallback: exact streaming radix over the remaining 18 bits
+    // (bits 17..10, 9..2, 1..0), then one ascending emit scan (as
+    // k_index_select_stream).
+    unsigned prefix = T;
+    int K = g_index_budget_d - cnt_gt, cgt = cnt_gt;
+    const int shifts[3] = {10, 2, 0}, widths[3] = {8, 8, 2};
+#pragma unroll 1
+    for (int p = 0; p < 3; p++) {
+      const int shift = shifts[p], wdt = widths[p];
+      h256[tid] = 0;
+      __syncthreads();
+      for (int b = tid; b < n; b += 256) {
+        const unsigned bits = __float_as_uint(row[b]);
+        if ((p == 0 ? isel_bin(bits) : bits >> (shift + wdt)) == prefix)
+          atomicAdd(&h256[(bits >> shift) & ((1u << wdt) - 1u)], 1u);
+      }
+      __syncthreads();
+      isel_find_desc<1>(h256, K, sh, wsum);
+      K -= sh[0];
+      cgt += sh[0];
+      prefix = (prefix << wdt) | (unsigned)sh[1];
+      __syncthreads();
+    }
+    const unsigned sstar = prefix;
+    const int need = g_index_budget_d - cgt;
+    int outbase = 0, eqbase = 0;
+    const int lane = tid % warpSize, w = tid / warpSize, nw = 256 / warpSize;
+#pragma unroll 1
+    for (int c0 = 0; c0 < n; c0 += 256) {
+      const int b = c0 + tid;
+      unsigned bits = b < n ? __float_as_uint(row[b]) : 0u;
+      bool gt = b < n && bits > sstar;
+      bool eq = b < n && bits == sstar;
+      unsigned long long bal_eq = __ballot_sync(~0ull, eq);
+      int eq_pre = __popcll(bal_eq & (lane ? (~0ull) >> (64 - lane) : 0ull));
+      if (lane == 0) shr_eq[w] = __popcll(bal_eq);
+      __syncthreads();
+      int eq_woff = 0;
+      for (int i = 0; i < nw; i++) eq_woff += i < w ? (int)shr_eq[i] : 0;
+      bool pick = gt || (eq && eqbase + eq_woff + eq_pre < need);
+      unsigned long long bal_sel = __ballot_sync(~0ull, pick);
+      if (lane == 0) shr_cnt[w] = __popcll(bal_sel);
+      __syncthreads();
+      int woff = 0, wtot = 0, eqtot = 0;
+      for (int i = 0; i < nw; i++) {
+        int c = (int)shr_cnt[i];
+        woff += i < w ? c : 0;
+        wtot += c;
+        eqtot += (int)shr_eq[i];
+      }
+      if (pick)
+        selected[(size_t)q * g_index_budget_d + outbase + woff +
+                 __popcll(bal_sel & (lane ? (~0ull) >> (64 - lane) : 0ull))] = b;
+      outbase += wtot;
+      eqbase = min(eqbase + eqtot, need);
+      __syncthreads();
+    }
+    return;
+  }
+  // ---- pass 2: definite ids (bin > T) + candidates (bin == T)
+  unsigned* const cbits = mem.big;
+  int* const cid = reinterpret_cast<int*>(mem.big + ISEL_CAP);
+  for (int b0 = tid; b0 < n; b0 += 256 * 8) {
+    unsigned v[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) v[k] = b0 + 256 * k < n ? __float_as_uint(row[b0 + 256 * k]) : 0u;
 #pragma unroll
     for (int k = 0; k < 8; k++) {
       const int b = b0 + 256 * k;

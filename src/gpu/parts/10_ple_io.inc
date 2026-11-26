@@ -993,6 +993,44 @@ __global__ void k_index_scores(const float* queries, const float* keys, float* s
   }
 }
 
+// WP-1: grid-stride fused 4-head ReLU score combine for the decode hot path.
+// Bit-identical to k_index_scores followed by the old combined-score formula
+// in k_index_select (the same per-head FMA chain, the same ordered
+// s += fmaxf(0, sum_h) reduction and the same 1/sqrt(128) scale), but each
+// warp writes one merged score per block instead of four head rows, so the
+// select stage reads a single combined row (75% less score traffic). Same
+// guard as k_index_scores: *pos < qsa_index_first() writes nothing.
+// grid = min(ceil(index_blocks / 4), QWENOX_INDEX_SCORE_CTAS), block = 128.
+__global__ void k_index_scores_comb_gs(const float* __restrict__ queries,
+                                       const float* __restrict__ keys,
+                                       float* __restrict__ scores,
+                                       const int* __restrict__ pos,
+                                       const int* __restrict__ ptab = nullptr) {
+  if (*pos < qsa_index_first()) return;
+  const int n = (*pos + 1) / 4;
+  const int lane = threadIdx.x % warpSize;
+  const int wid = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  const int nwarp = gridDim.x * (blockDim.x / warpSize);
+  for (int b = wid; b < n; b += nwarp) {
+    const float* kb = keys + (size_t)ik_blk(ptab, b) * 128;
+    float sum_h[4];
+#pragma unroll
+    for (int h = 0; h < 4; h++) {
+      float sum = 0.f;
+      for (int d = lane; d < 128; d += warpSize)
+        sum += queries[h * 128 + d] * kb[d];
+      for (int s = warpSize / 2; s; s >>= 1) sum += __shfl_down_sync(~0ull, sum, s);
+      sum_h[h] = sum;
+    }
+    if (lane == 0) {
+      float s = 0.f;
+#pragma unroll
+      for (int h = 0; h < 4; h++) s += fmaxf(0.f, sum_h[h]);
+      scores[b] = s * 0.08838834764831845f;
+    }
+  }
+}
+
 // Paged prefill: gather logical blocks [0, nb) of one layer's indexer keys
 // into a contiguous scratch so the score sgemm / tiled kernel keep their
 // exact shape (bit-identical to the unpaged layout). grid = nb, block = 128.
@@ -1092,8 +1130,50 @@ static void index_select_rocprim(const float* scores, int stride, int* selected,
         scores, stride, selected, first, pos);
 }
 
+// WP-1 decode fast path gate. QWENOX_INDEX_OLDSEL keeps the original path;
+// QWENOX_INDEX_POS_FAST=0 turns the fused combined path off for A/B runs.
+static inline bool index_pos_fast_on() {
+  static const bool on = getenv("QWENOX_INDEX_OLDSEL") == nullptr &&
+                         !(getenv("QWENOX_INDEX_POS_FAST") &&
+                           getenv("QWENOX_INDEX_POS_FAST")[0] == '0');
+  return on;
+}
+// Cap for the grid-stride fused scorer CTAs (blocks of 128, 4 warps). The
+// grid-stride loop covers all blocks even when this is below ceil(n/4).
+static inline int index_score_ctas_cap() {
+  static const int cap = [] {
+    const char* e = getenv("QWENOX_INDEX_SCORE_CTAS");
+    int v = (e && *e) ? atoi(e) : 2048;
+    return v > 0 ? v : 2048;
+  }();
+  return cap;
+}
+// Decode: fused 4-head ReLU combine in one pass into a single combined row,
+// matching k_index_scores + the old combine bit-for-bit (WP-1).
+static inline void index_scores_pos(const float* queries, const float* keys,
+                                    float* scores, int index_blocks,
+                                    const int* pos, const int* ptab,
+                                    hipStream_t str) {
+  const int full_ctas = (index_blocks + 3) / 4;
+  if (index_pos_fast_on()) {
+    const int ctas = std::min(full_ctas, index_score_ctas_cap());
+    k_index_scores_comb_gs<<<ctas, 128, 0, str>>>(queries, keys, scores, pos, ptab);
+  } else {
+    k_index_scores<<<full_ctas, 128, 0, str>>>(queries, keys, scores, index_blocks,
+                                               pos, ptab);
+  }
+}
+
 static void index_select(const float* scores, int stride, int* selected,
                          int first, int count, const int* pos = nullptr) {
+  // WP-1: single-query decode select. scores is the merged combined row from
+  // index_scores_pos; the pos_comb selector routes by *pos and is bit-exact vs
+  // the old k_index_scores + k_index_select<4|8, 512|1024, false> path.
+  if (pos != nullptr && count == 1 && index_pos_fast_on()) {
+    k_index_select_pos_comb<<<1, 256, 0, g_str>>>(scores, stride, selected, first,
+                                                  ISEL_CAP, pos);
+    return;
+  }
   int n = pos ? stride : min(stride, (first + count) / 4);
   static bool old_sel = getenv("QWENOX_INDEX_OLDSEL") != nullptr;
   if (!old_sel && n > g_index_budget && n <= 8192) {
