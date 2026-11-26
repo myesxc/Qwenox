@@ -4183,12 +4183,29 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       ssd_pause_n = n;
       ssd_pause_fixed = !g.ckpt.empty() && tok == g.ckpt[0];
     };
+    const int ckpt_min_gap = ckpt_min_gap_env();
+    int last_ckpt_ngen = -1;  // ngen of last successful rckpt::save (-1 = none)
+    auto want_ckpt = [&](int tok) -> bool {
+      if (ckpt_toks.empty() || !ckpt_toks.count(tok)) return false;
+      if (g.ids.size() + (size_t)ngen < rckpt::min_tokens()) return false;
+      if (ckpt_min_gap > 0 && last_ckpt_ngen >= 0 &&
+          (ngen - last_ckpt_ngen) < ckpt_min_gap) {
+        // Primary checkpoint token (e.g. <tool_call>) suppressed because a
+        // nearby successful checkpoint (e.g. </think>) already covers it:
+        // freeze ssd_pause_n so a much later pause does not overwrite it.
+        if (!ssd_pause_fixed && ssd_pause_n > 0 && !g.ckpt.empty() && tok == g.ckpt[0])
+          ssd_pause_fixed = true;
+        return false;
+      }
+      return true;
+    };
     auto ckpt_pause = [&](bool mtp_ok) -> bool {
       hist.assign(m.chist.begin(), m.chist.end());
       if (rckpt::save(m, hist, mtp_ok && mtp_live, false)) {
         fprintf(stderr, "%s ckpt: saved %zu tokens (before token %d, req %lld)\n",
                 log_ts(), hist.size(), pause_tok, (long long)g.req);
         note_pause(hist.size(), pause_tok);
+        last_ckpt_ngen = ngen;
       }
       if (!send_tok(pause_tok, g.sample && g.logprobs, pause_lp)) return false;
       if (g.sample) smp.remember(pause_tok);  // the loop's sampler view is gone
@@ -4233,7 +4250,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       auto emit_ng = [&](int tok) -> bool {
         if (ngen >= g.max_tokens) return false;
         if (eos.count(tok)) { reason = "done"; return false; }
-        if (ckpt_toks.count(tok)) { pause_tok = tok; pause_lp = 0.0f; return false; }
+        if (want_ckpt(tok)) { pause_tok = tok; pause_lp = 0.0f; return false; }
         if (!send_tok(tok, false, 0.0f)) return false;
         dl_tick();
         return !cancel;
@@ -4241,7 +4258,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       auto emit_ng_smp = [&](int tok, float lp) -> bool {
         if (ngen >= g.max_tokens) return false;
         if (eos.count(tok)) { reason = "done"; return false; }
-        if (ckpt_toks.count(tok)) { pause_tok = tok; pause_lp = lp; return false; }
+        if (want_ckpt(tok)) { pause_tok = tok; pause_lp = lp; return false; }
         if (!send_tok(tok, g.logprobs, lp)) return false;
         dl_tick();
         return !cancel;
@@ -4333,7 +4350,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
                 reason = "done";
                 return false;
               }
-              if (ckpt_toks.count(tok)) { pause_tok = tok; pause_lp = lp; return false; }
+              if (want_ckpt(tok)) { pause_tok = tok; pause_lp = lp; return false; }
               if (!send_tok(tok, g.logprobs, lp)) return false;
               dl_tick();
               return !cancel;
@@ -4346,7 +4363,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
                 reason = "done";
                 return false;
               }
-              if (ckpt_toks.count(tok)) { pause_tok = tok; pause_lp = 0.0f; return false; }
+              if (want_ckpt(tok)) { pause_tok = tok; pause_lp = 0.0f; return false; }
               if (!send_tok(tok, false, 0.0f)) return false;
               dl_tick();
               return !cancel;
@@ -4385,17 +4402,17 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
         if (!send_tok(cur, g.logprobs, cur_lp)) break;
         if (i + 1 < g.max_tokens) {
           int fed = cur;  // the token forward() ingests (pre-sampling)
-          const bool need_amx = (!g.sample && !repeat_greedy) ||
-                                (!ckpt_toks.empty() && ckpt_toks.count(fed));
+          const bool do_ckpt = want_ckpt(fed);
+          const bool need_amx = (!g.sample && !repeat_greedy) || do_ckpt;
           cur = m.forward_step(fed, need_amx);
           hist.push_back(fed);
           // Serial decode advances one token at a time: checkpoint right
           // after a ckpt token (mtp is stale on this path).
-          if (!ckpt_toks.empty() && ckpt_toks.count(fed) &&
-              rckpt::save(m, hist, false, false)) {
+          if (do_ckpt && rckpt::save(m, hist, false, false)) {
             fprintf(stderr, "%s ckpt: saved %zu tokens (after token %d, req %lld)\n",
                     log_ts(), hist.size(), fed, (long long)g.req);
             note_pause(hist.size(), fed);
+            last_ckpt_ngen = ngen;
           }
           if (g.sample) {
             // sms_serial: GPU corrections + top-k prefilter, host replays the

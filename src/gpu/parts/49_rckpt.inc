@@ -285,6 +285,7 @@ static bool retain_and_push(Ck&& ck, bool retry) {
 }
 
 bool enabled() { return g_on; }
+size_t min_tokens() { return g_min_tokens; }
 
 // Background-fill the pinned pool with g_cap + 2 buffer sets (the LRU keeps at
 // most g_cap checkpoints; +2 covers a save before the evicted one is freed).
