@@ -465,6 +465,15 @@ struct GpuModel {
   int* d_dv_ids = nullptr;  // 子表下标 -> 全局 token id（设备）
   std::vector<int> h_dv_ids;
   int n_dv = 0;
+  // WP7-4: sampled-draft 专用紧凑子词表（w_dv_sam），独立于 greedy 的 w_dv。
+  // QWENOX_QDV1_SAMPLE 启用且找到专门文件（QWENOX_SAMPLE_DRAFT_VOCAB_FILE 或
+  // 模型目录下的 qwen38-draft-vocab-s48k.bin）时加载；否则 n_dv_sam == 0，
+  // eff_* 帮助函数无缝复用 w_dv / d_dv_ids / h_dv_ids / n_dv（零重复分配）。
+  WView w_dv_sam{};
+  uint8_t* w_dv_sam_owned_ = nullptr;  // w_dv_sam 独立 hipMalloc 的所有者指针
+  int* d_dv_sam_ids = nullptr;  // 采样子表下标 -> 全局 token id（设备）
+  std::vector<int> h_dv_sam_ids;
+  int n_dv_sam = 0;
   // Paged QSA KV (memory model Phase A1). The trunk FP32 KV cache (d_kc/d_vc)
   // and indexer keys (d_ik) are addressed through a logical->physical page
   // table (KV_PAGE = 256 tokens = 64 indexer blocks; one table shared by all
@@ -1125,6 +1134,30 @@ struct GpuModel {
   std::vector<float> h_sm_pv;      //   shared H2D may still be in flight)
   std::vector<int> sms_out_ids;    // truncated top-k results [rows][k]
   std::vector<float> sms_out_vals;
+  // WP7-4: capture-safe single-pass exact top-k (k_sms_topk1_s1/s2). The
+  // kernels read the *d_tk1_k scalar set by mtp_step's I32Set and write the
+  // sorted k (id, val) winners straight into the pinned p_tk1_* buffers, so
+  // the fixed grids can be baked into mtp_g_exec_ with zero host traffic.
+  // QWENOX_SMS_TOPK1_FAST=0 reverts completely (buffers stay null).
+  static bool sms_topk1_fast_on() {
+    static const bool on = !env_zero("QWENOX_SMS_TOPK1_FAST");
+    return on;
+  }
+  int* d_tk1_k = nullptr;      // [1] device scalar top-k gate (0 = no-op)
+  float* d_tk1_cv = nullptr;   // [64][64] stage-1 cand values
+  int* d_tk1_ci = nullptr;     // [64][64] stage-1 cand ids
+  int* p_tk1_ids = nullptr;    // [64] pinned host winner ids
+  float* p_tk1_vals = nullptr; // [64] pinned host winner values
+  bool mtp_tk1_done_ = false;  // the last mtp_step ran the fused top-k
+  // Active sampled-draft sub-vocab helpers: w_dv_sam when loaded, else w_dv.
+  int eff_n_dv_sam() const { return n_dv_sam > 0 ? n_dv_sam : n_dv; }
+  const WView& eff_w_dv_sam() const { return n_dv_sam > 0 ? w_dv_sam : w_dv; }
+  const int* eff_d_dv_sam_ids() const {
+    return n_dv_sam > 0 ? d_dv_sam_ids : d_dv_ids;
+  }
+  const std::vector<int>& eff_h_dv_sam_ids() const {
+    return n_dv_sam > 0 ? h_dv_sam_ids : h_dv_ids;
+  }
   // Rollback snapshots (spec verify): S/convst per accepted depth, indexer
   // proj rows per QSA layer. Written only when spec_snap is set. One slot's
   // verify chunk needs gamma+1 <= 9 rows (gamma <= 8); kVSnapRows reserves
@@ -1658,6 +1691,15 @@ struct GpuModel {
       CK(hipHostMalloc((void**)&p_sm_cv, (SMS_BIAS_CAP + SMS_HIST_CAP) * sizeof(float),
                        hipHostMallocDefault));
     }
+    if (sms_topk1_fast_on()) {  // WP7-4 fused single-pass top-k scratch
+      CK(hipMalloc(&d_tk1_k, sizeof(int)));
+      CK(hipMemset(d_tk1_k, 0, sizeof(int)));
+      CK(hipMalloc(&d_tk1_cv, (size_t)kSmsTk1Blocks * kSmsTk1MaxK * sizeof(float)));
+      CK(hipMalloc(&d_tk1_ci, (size_t)kSmsTk1Blocks * kSmsTk1MaxK * sizeof(int)));
+      const unsigned zc_flags = hipHostMallocCoherent | hipHostMallocMapped;
+      CK(hipHostMalloc((void**)&p_tk1_ids, kSmsTk1MaxK * sizeof(int), zc_flags));
+      CK(hipHostMalloc((void**)&p_tk1_vals, kSmsTk1MaxK * sizeof(float), zc_flags));
+    }
     DALLOC(&d_keys, 10240 * 4);
     DALLOC(&d_v, 2560 * 4);
     DALLOC(&d_kn, 10240 * 4);
@@ -2055,6 +2097,35 @@ struct GpuModel {
       (void)hipFree(d_dv_ids);
       d_dv_ids = nullptr;
     }
+    if (w_dv_sam_owned_) {  // WP7-4 sampled-draft 子词表独立 hipMalloc
+      (void)hipFree(w_dv_sam_owned_);
+      w_dv_sam_owned_ = nullptr;
+      w_dv_sam.data = nullptr;
+    }
+    if (d_dv_sam_ids) {
+      (void)hipFree(d_dv_sam_ids);
+      d_dv_sam_ids = nullptr;
+    }
+    if (d_tk1_k) {
+      (void)hipFree(d_tk1_k);
+      d_tk1_k = nullptr;
+    }
+    if (d_tk1_cv) {
+      (void)hipFree(d_tk1_cv);
+      d_tk1_cv = nullptr;
+    }
+    if (d_tk1_ci) {
+      (void)hipFree(d_tk1_ci);
+      d_tk1_ci = nullptr;
+    }
+    if (p_tk1_ids) {
+      (void)hipHostFree(p_tk1_ids);
+      p_tk1_ids = nullptr;
+    }
+    if (p_tk1_vals) {
+      (void)hipHostFree(p_tk1_vals);
+      p_tk1_vals = nullptr;
+    }
     for (int t = 0; t < 2; t++)  // WP5-3: single-step MTP draft graphs
       for (int m = 0; m < 3; m++)
         if (mtp_g_exec_[t][m]) {
@@ -2292,7 +2363,7 @@ struct GpuModel {
   //（采样草稿需要完整分布，host_logits/argmax_out=false 时不启用）；
   // verify 不经过，提交输出不变——草稿弱一点只掉接受率。
   void setup_draft_vocab_list() {
-    if (env_zero("QWENOX_QDV1")) return;  // 一键关闭 QDV1（消融对比）
+    if (env_zero("QWENOX_QDV1")) { setup_sample_draft_vocab_list(); return; }  // 一键关闭 QDV1（消融对比）
     if (w_dv_owned_ || d_dv_ids || !h_dv_ids.empty()) return;  // 防重复调用泄漏
     // 临时设备 scratch 的小型 RAII guard：任何 C++ 异常/提前返回路径都自动 hipFree。
     struct HipScratchGuard {
@@ -2339,6 +2410,7 @@ struct GpuModel {
     const Tensor& lm = ckpt.at("lm_head.weight");
     if (lm.dtype != 16) {  // 非 ht：行收集路径（GGUF 原生 / bf16 / q8g32），不重量化
       setup_draft_vocab_gather(lm);
+      setup_sample_draft_vocab_list();  // WP7-4 sampled-draft 子词表（如有）
       return;
     }
     // QWENOX_QDV1_DTYPE：草稿头重打包格式。默认紧凑 q4cp（232 MiB，256 GB/s
@@ -2412,6 +2484,7 @@ struct GpuModel {
       n_dv = (int)n;
       fprintf(stderr, "draft vocab: %d ids (%.1f%% of vocab), q8g32 table %.0f MiB\n",
               n_dv, 100.0 * n / g_cfg.vocab, tbl / 1048576.0);
+      setup_sample_draft_vocab_list();  // WP7-4 sampled-draft 子词表（如有）
       return;
     }
     const Tensor& emb = ckpt.at("embed_tokens.weight");  // q4cp codebook 来源
@@ -2497,6 +2570,266 @@ struct GpuModel {
     n_dv = (int)n;
     fprintf(stderr, "draft vocab: %d ids (%.1f%% of vocab), q4cp table %.0f MiB\n",
             n_dv, 100.0 * n / g_cfg.vocab, total / 1048576.0);
+    setup_sample_draft_vocab_list();  // WP7-4 sampled-draft 子词表（如有）
+  }
+
+  // QWENOX_QDV1_SAMPLE 采样草稿子词表（w_dv_sam）：独立于 greedy w_dv 的紧凑
+  // 采样子表。默认 q8g32（零 4-bit codebook 误差，72k 行约 196 MiB）；
+  // QWENOX_QDV1_SAMPLE_DTYPE 可改回 "q4"/"q4cp"（约 99 MiB）。文件格式与 QDV1
+  // 相同（'QDV1' + n + n*u32 升序全局 id），取 QWENOX_SAMPLE_DRAFT_VOCAB_FILE
+  // 或模型同目录的 qwen38-draft-vocab-s48k.bin；两者都不存在时静默回退复用
+  // w_dv（n_dv_sam == 0，eff_* 无缝指向 greedy 表，零重复分配）。由
+  // setup_draft_vocab_list 的成功分支在末尾调用，保持与贪心自动发现一致的
+  // "自动发现失败静默跳过、显式路径失败抛错"语义。
+  void setup_sample_draft_vocab_list() {
+    if (env_zero("QWENOX_QDV1_SAMPLE")) return;  // 未启用
+    if (w_dv_sam_owned_ || d_dv_sam_ids || !h_dv_sam_ids.empty()) return;
+    struct HipScratchGuard {
+      void* p = nullptr;
+      ~HipScratchGuard() { if (p) (void)hipFree(p); }
+    };
+    const char* path = getenv("QWENOX_SAMPLE_DRAFT_VOCAB_FILE");
+    const bool exotic_path = path && *path;
+    std::string auto_path;
+    if (!exotic_path) {
+      const auto& ms = ckpt.mappings();
+      if (ms.empty()) return;
+      const std::string dir =
+          std::filesystem::path(ms[0].path).parent_path().string();
+      const std::filesystem::path p =
+          std::filesystem::path(dir) / "qwen38-draft-vocab-s48k.bin";
+      std::error_code ec;
+      if (!std::filesystem::exists(p, ec) || ec) return;
+      auto_path = p.string();
+      path = auto_path.c_str();
+    }
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+      if (!exotic_path) return;
+      throw std::runtime_error(std::string("sample draft vocab: cannot open ") + path);
+    }
+    uint32_t magic = 0, n = 0;
+    bool ok = fread(&magic, 4, 1, f) == 1 && magic == 0x31564451u &&
+              fread(&n, 4, 1, f) == 1 && n > 0 && n <= (uint32_t)g_cfg.vocab;
+    if (ok) {
+      h_dv_sam_ids.resize(n);
+      ok = fread(h_dv_sam_ids.data(), 4, n, f) == n;
+    }
+    fclose(f);
+    if (!ok)
+      throw std::runtime_error("sample draft vocab: bad or truncated QDV1 file");
+    for (size_t i = 0; i < h_dv_sam_ids.size(); i++) {
+      const int v = h_dv_sam_ids[i];
+      if (v < 0 || v >= g_cfg.vocab || (i && v <= h_dv_sam_ids[i - 1]))
+        throw std::runtime_error(
+            "sample draft vocab: ids must be sorted, unique, in range");
+    }
+    const Tensor& lm = ckpt.at("lm_head.weight");
+    if (lm.dtype != 16) {  // 非 ht：整行收集（字节原样，无重量化误差）
+      setup_sample_draft_vocab_gather(lm);
+      return;
+    }
+    const char* qdtype = getenv("QWENOX_QDV1_SAMPLE_DTYPE");
+    const bool q4want =
+        qdtype && (!strcmp(qdtype, "q4") || !strcmp(qdtype, "q4cp"));
+    const WView wlm = wview(lm);
+    const int K = (int)g_cfg.d, ntx = K >> 7;
+    const int rowblk = g_cfg.vocab / 128;
+    const int RB = 32;  // 4096 行/chunk
+    const int gs = K / 32;
+    std::vector<uint16_t> h_bf((size_t)RB * 128 * K);
+    std::vector<float> wrow(K);
+    size_t out_r = 0, idi = 0;
+    HipScratchGuard d_bf_guard;
+    CK(hipMalloc(&d_bf_guard.p, (size_t)RB * 128 * K * 2));
+    uint16_t* const d_bf = (uint16_t*)d_bf_guard.p;
+    uint8_t* p = nullptr;
+    if (!q4want) {  // 默认 q8g32：int8 codes + f16 per-32 scales 双平面
+      const size_t tbl = (size_t)n * K + (size_t)n * gs * 2;
+      std::vector<int8_t> codes((size_t)n * K);
+      std::vector<uint16_t> scales((size_t)n * gs);
+      for (int b0 = 0; b0 < rowblk; b0 += RB) {
+        const int nb = std::min(RB, rowblk - b0);
+        if (idi >= h_dv_sam_ids.size() ||
+            (uint64_t)h_dv_sam_ids[idi] >= (uint64_t)(b0 + nb) * 128)
+          continue;
+        k_ht_deq_bf16<<<nb * ntx, 256, 0, g_str>>>(
+            wlm.data + (size_t)b0 * ntx * 8192, wlm.suh, wlm.svh + (size_t)b0 * 128,
+            d_bf, K);
+        CK(hipMemcpy(h_bf.data(), d_bf, (size_t)nb * 128 * K * 2,
+                     hipMemcpyDeviceToHost));
+        while (idi < h_dv_sam_ids.size() &&
+               (uint64_t)h_dv_sam_ids[idi] < (uint64_t)(b0 + nb) * 128) {
+          const uint16_t* row =
+              h_bf.data() + (size_t)(h_dv_sam_ids[idi] - b0 * 128) * K;
+          for (int c = 0; c < K; c++) wrow[c] = hgn::bf16_to_f32(row[c]);
+          int8_t* qrow = codes.data() + (size_t)out_r * K;
+          uint16_t* srow = scales.data() + (size_t)out_r * gs;
+          for (int g = 0; g < gs; g++) {
+            float mx = 0.f;
+            for (int c = 0; c < 32; c++) mx = std::max(mx, fabsf(wrow[g * 32 + c]));
+            const uint16_t sh = f32_to_f16_ieee_rne(mx / 127.0f);
+            const float sc = f16_to_f32_host(sh);
+            const float inv = sc > 0.f ? 1.0f / sc : 0.0f;
+            srow[g] = sh;
+            for (int c = 0; c < 32; c++)
+              qrow[g * 32 + c] = (int8_t)std::max(
+                  -127, std::min(127, (int)lrintf(wrow[g * 32 + c] * inv)));
+          }
+          out_r++;
+          idi++;
+        }
+      }
+      CK(hipMalloc(&p, tbl));
+      w_dv_sam_owned_ = p;
+      CK(hipMemcpy(p, codes.data(), codes.size(), hipMemcpyHostToDevice));
+      CK(hipMemcpy(p + codes.size(), scales.data(), scales.size() * 2,
+                   hipMemcpyHostToDevice));
+      w_dv_sam.dtype = 8;
+      w_dv_sam.data = w_dv_sam_owned_;
+      w_dv_sam.rows = n;
+      w_dv_sam.cols = K;
+      w_dv_sam.scale_stride = 0;
+      CK(hipMalloc(&d_dv_sam_ids, (size_t)n * 4));
+      CK(hipMemcpy(d_dv_sam_ids, h_dv_sam_ids.data(), (size_t)n * 4,
+                   hipMemcpyHostToDevice));
+      n_dv_sam = (int)n;
+      fprintf(stderr,
+              "sample draft vocab: %d ids (%.1f%% of vocab), q8g32 table %.0f MiB\n",
+              n_dv_sam, 100.0 * n / g_cfg.vocab, tbl / 1048576.0);
+      return;
+    }
+    // q4cp：embed_tokens 64B codebook + nibble codes + per-32 f16 scales。
+    const Tensor& emb = ckpt.at("embed_tokens.weight");
+    if (emb.dtype != 5)
+      throw std::runtime_error("sample draft vocab: embed_tokens is not q4cp");
+    float cb[16];
+    memcpy(cb, emb.data, 64);
+    float cbmax = 0.f;
+    for (float v : cb) cbmax = std::max(cbmax, fabsf(v));
+    if (cbmax <= 0.f) throw std::runtime_error("sample draft vocab: empty codebook");
+    {
+      const size_t total = 64 + (size_t)n * K / 2 + (size_t)n * gs * 2;
+      std::vector<uint8_t> codes((size_t)n * K / 2);
+      std::vector<uint8_t> scales((size_t)n * gs * 2);
+      for (int b0 = 0; b0 < rowblk; b0 += RB) {
+        const int nb = std::min(RB, rowblk - b0);
+        if (idi >= h_dv_sam_ids.size() ||
+            (uint64_t)h_dv_sam_ids[idi] >= (uint64_t)(b0 + nb) * 128)
+          continue;
+        k_ht_deq_bf16<<<nb * ntx, 256, 0, g_str>>>(
+            wlm.data + (size_t)b0 * ntx * 8192, wlm.suh, wlm.svh + (size_t)b0 * 128,
+            d_bf, K);
+        CK(hipMemcpy(h_bf.data(), d_bf, (size_t)nb * 128 * K * 2,
+                     hipMemcpyDeviceToHost));
+        while (idi < h_dv_sam_ids.size() &&
+               (uint64_t)h_dv_sam_ids[idi] < (uint64_t)(b0 + nb) * 128) {
+          const uint16_t* row =
+              h_bf.data() + (size_t)(h_dv_sam_ids[idi] - b0 * 128) * K;
+          for (int c = 0; c < K; c++) wrow[c] = hgn::bf16_to_f32(row[c]);
+          uint8_t* crow = codes.data() + out_r * (K / 2);
+          uint16_t* srow = (uint16_t*)(scales.data() + out_r * gs * 2);
+          for (int g = 0; g < gs; g++) {
+            float mx = 0.f;
+            for (int c = 0; c < 32; c++) mx = std::max(mx, fabsf(wrow[g * 32 + c]));
+            const uint16_t sh = f32_to_f16_host(mx / cbmax);
+            const float scq = f16_to_f32_host(sh);
+            srow[g] = sh;
+            for (int c = 0; c < 32; c++) {
+              const float w = wrow[g * 32 + c];
+              int best = 0;
+              float bd = FLT_MAX;
+              if (scq > 0.f)
+                for (int j = 0; j < 16; j++) {
+                  const float dd = fabsf(cb[j] * scq - w);
+                  if (dd < bd) { bd = dd; best = j; }
+                }
+              uint8_t& byte = crow[(g * 32 + c) / 2];
+              if (c & 1) byte |= (uint8_t)(best << 4);
+              else byte = (uint8_t)best;
+            }
+          }
+          out_r++;
+          idi++;
+        }
+      }
+      CK(hipMalloc(&p, total));
+      w_dv_sam_owned_ = p;
+      CK(hipMemcpy(p, cb, 64, hipMemcpyHostToDevice));
+      CK(hipMemcpy(p + 64, codes.data(), codes.size(), hipMemcpyHostToDevice));
+      CK(hipMemcpy(p + 64 + codes.size(), scales.data(), scales.size(),
+                   hipMemcpyHostToDevice));
+      w_dv_sam.dtype = 5;
+      w_dv_sam.data = p;
+      w_dv_sam.rows = n;
+      w_dv_sam.cols = K;
+      w_dv_sam.scale_stride = ((uint64_t)(gs * 2) + 15) & ~15ull;
+      CK(hipMalloc(&d_dv_sam_ids, (size_t)n * 4));
+      CK(hipMemcpy(d_dv_sam_ids, h_dv_sam_ids.data(), (size_t)n * 4,
+                   hipMemcpyHostToDevice));
+      n_dv_sam = (int)n;
+      fprintf(stderr,
+              "sample draft vocab: %d ids (%.1f%% of vocab), q4cp table %.0f MiB\n",
+              n_dv_sam, 100.0 * n / g_cfg.vocab, total / 1048576.0);
+    }
+  }
+
+  // 非 ht lm_head 的采样子词表变体：按 id 表整行收集（与 setup_draft_vocab_gather
+  // 同理，字节原样）；表体用独立 hipMalloc（w_dv_sam_owned_ 由析构释放）。
+  void setup_sample_draft_vocab_gather(const Tensor& lm) {
+    const int n = (int)h_dv_sam_ids.size();
+    const uint64_t K = g_cfg.d;
+    const WView wlm = wview(lm);
+    uint64_t tbl = 0;
+    uint8_t* p = nullptr;
+    CK(hipMalloc(&d_dv_sam_ids, (size_t)n * 4));
+    CK(hipMemcpy(d_dv_sam_ids, h_dv_sam_ids.data(), (size_t)n * 4,
+                 hipMemcpyHostToDevice));
+    const char* tname = "gguf-native";
+    if (ggd_dtype(lm.dtype) || lm.dtype == 0) {
+      const uint64_t rb =
+          ggd_dtype(lm.dtype) ? ggd::row_bytes(lm.dtype - ggd::kDtypeBase, K) : K * 2;
+      if (rb % 4) {
+        fprintf(stderr, "sample draft vocab: lm_head row bytes %llu not dword-aligned; off\n",
+                (unsigned long long)rb);
+        goto off;
+      }
+      tbl = (size_t)n * rb;
+      CK(hipMalloc(&p, tbl));
+      w_dv_sam_owned_ = p;
+      k_rows_gather32<<<(unsigned)(((size_t)n * (rb / 4) + 255) / 256), 256, 0, g_str>>>(
+          wlm.data, rb, d_dv_sam_ids, p, n, rb / 4);
+      tname = ggd_dtype(lm.dtype) ? "gguf-native" : "bf16";
+    } else if (lm.dtype == 8) {  // q8g32：codes + scales 双平面各收一次
+      const uint64_t sb = K / 32 * 2;
+      tbl = (size_t)n * (K + sb);
+      CK(hipMalloc(&p, tbl));
+      w_dv_sam_owned_ = p;
+      k_rows_gather32<<<(unsigned)(((size_t)n * (K / 4) + 255) / 256), 256, 0, g_str>>>(
+          wlm.data, K, d_dv_sam_ids, p, n, K / 4);
+      k_rows_gather32<<<(unsigned)(((size_t)n * (sb / 4) + 255) / 256), 256, 0, g_str>>>(
+          wlm.data + wlm.rows * K, sb, d_dv_sam_ids, p + (size_t)n * K, n, sb / 4);
+      tname = "q8g32";
+    } else {
+      fprintf(stderr, "sample draft vocab: lm_head dtype %d has no gather path; off\n",
+              (int)lm.dtype);
+      goto off;
+    }
+    CK(hipGetLastError());
+    w_dv_sam.dtype = lm.dtype;
+    w_dv_sam.data = p;
+    w_dv_sam.rows = n;
+    w_dv_sam.cols = K;
+    w_dv_sam.scale_stride = 0;
+    n_dv_sam = n;
+    fprintf(stderr,
+            "sample draft vocab: %d ids (%.1f%% of vocab), gathered %s table %.0f MiB\n",
+            n_dv_sam, 100.0 * n / g_cfg.vocab, tname, tbl / 1048576.0);
+    return;
+  off:
+    h_dv_sam_ids.clear();
+    CK(hipFree(d_dv_sam_ids));
+    d_dv_sam_ids = nullptr;
   }
 
   // 非 ht lm_head 的 QDV1 变体：按 id 表从源表整行收集（字节原样，无重量化
@@ -10797,14 +11130,31 @@ struct GpuModel {
     const int dvn = (!dvl && draft_vocab > 0 && !mtp_host_logits_)
                         ? std::min(draft_vocab, g_cfg.vocab)
                         : 0;
-    if (dv_sample && n_dv > 0 && !mtp_host_logits_ && !argmax_out)
-      gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
-    else if (dvl)
+    if (dv_sample && eff_n_dv_sam() > 0 && !mtp_host_logits_ && !argmax_out) {
+      gemv(eff_w_dv_sam(), d_x, d_logits, 0, (uint64_t)eff_n_dv_sam());
+      // WP7-4: capture-safe single-pass exact top-k tail. The kernels read
+      // *d_tk1_k (set eagerly by mtp_step) and no-op when it is <= 0; during
+      // mtp_graph_capture the fixed grids are baked into mtp_g_exec_[mi==2].
+      if (d_tk1_k && p_tk1_ids) {
+        k_sms_topk1_s1<<<kSmsTk1Blocks, 256, 0, g_str>>>(
+            d_logits, eff_n_dv_sam(), d_tk1_k, d_tk1_cv, d_tk1_ci);
+        k_sms_topk1_s2<<<1, 256, 0, g_str>>>(
+            d_tk1_cv, d_tk1_ci, d_tk1_k, eff_d_dv_sam_ids(), p_tk1_ids,
+            p_tk1_vals);
+      }
+    } else if (dvl)
       gemv(w_dv, d_x, d_logits, 0, (uint64_t)n_dv);
     else if (dvn)  // q4cp scales sit behind a codes region sized by lm.rows; nrows
       gemv(lm, d_x, d_logits, 0, (uint64_t)dvn);  // keeps that base intact
     else
       gemv(lm, d_x, d_logits);
+    if (!argmax_out && !mtp_host_logits_ && !dv_sample && d_tk1_k && p_tk1_ids) {
+      // 全词表（或前缀截断）采样步的同一 fused top-k tail（mi == 1）。
+      k_sms_topk1_s1<<<kSmsTk1Blocks, 256, 0, g_str>>>(
+          d_logits, dvn ? dvn : g_cfg.vocab, d_tk1_k, d_tk1_cv, d_tk1_ci);
+      k_sms_topk1_s2<<<1, 256, 0, g_str>>>(d_tk1_cv, d_tk1_ci, d_tk1_k, nullptr,
+                                           p_tk1_ids, p_tk1_vals);
+    }
     if (argmax_out && !mtp_host_logits_) {
       if (dvl) {
         argmax_rows(d_logits, n_dv, 1, d_amx_cand, amx_dst, g_str);
@@ -10885,11 +11235,30 @@ struct GpuModel {
   int mtp_step(const float* tap, int tok,
                std::vector<float>* host_logits = nullptr,
                bool argmax_out = true, const int* d_tok_in = nullptr,
-               int* d_amx_out = nullptr, bool dv_sample = false) {
+               int* d_amx_out = nullptr, bool dv_sample = false,
+               int topk_out = 0) {
     // B0: row mtp_pos is in the shared pool; drafts run ahead of the trunk
     // (rows pos-1 .. pos+gamma-2), so map / un-share the page first
     kv_prepare(mtp_pos, mtp_pos + 1);
+    mtp_host_logits_ = host_logits != nullptr;
+    // WP7-4: fast fused exact top-k gate. Zero disables the tail (penalties/
+    // biases active, top_k outside 1..64, feature off, buffers missing) and
+    // the captured kernels become a ~1 us no-op; mtp_tk1_done_ mirrors it for
+    // the callers (draw / spec_loop_sample).
+    const int n_cand_vocab =
+        (dv_sample && eff_n_dv_sam() > 0) ? eff_n_dv_sam() : g_cfg.vocab;
+    const int tk_eff =
+        (!argmax_out && !mtp_host_logits_ && sms_topk1_fast_on() &&
+         topk_out >= 1 && topk_out <= kSmsTk1MaxK && sm_nb == 0 && sm_nh == 0 &&
+         n_cand_vocab >= topk_out && n_cand_vocab <= 262144 && d_tk1_k &&
+         p_tk1_ids && p_tk1_vals)
+            ? topk_out
+            : 0;
     I32Set iset{{d_mpos}, {mtp_pos}, 1};
+    if (d_tk1_k) {
+      iset.p[iset.n] = d_tk1_k;
+      iset.v[iset.n++] = tk_eff;
+    }
     if (d_tok_in)
       CK(hipMemcpyAsync(d_mtok, d_tok_in, 4, hipMemcpyDeviceToDevice, g_str));
     else {
@@ -10897,11 +11266,11 @@ struct GpuModel {
       iset.v[iset.n++] = tok;
     }
     k_set_i32<<<1, 32, 0, g_str>>>(iset);
-    mtp_host_logits_ = host_logits != nullptr;
     int id = -1;
     if (mtp_graph_ok(tap, host_logits)) {
       const int ti = (tap == d_mR) ? 1 : 0;
-      const int mi = argmax_out ? 0 : ((dv_sample && n_dv > 0) ? 2 : 1);
+      const int mi =
+          argmax_out ? 0 : ((dv_sample && eff_n_dv_sam() > 0) ? 2 : 1);
       // First call per (tap, mode) stays Eager and warms the lazy norm/rope/
       // descriptor caches; the second captures, every later call replays.
       if (mtp_g_state_[ti][mi] == 0 && mtp_g_warm_[ti][mi]++ >= 1)
@@ -10917,6 +11286,7 @@ struct GpuModel {
             CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
         }
         mtp_pos++;
+        mtp_tk1_done_ = (tk_eff > 0);
         return id;
       }
     }
@@ -10929,6 +11299,7 @@ struct GpuModel {
       CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
     }
     mtp_pos++;
+    mtp_tk1_done_ = (tk_eff > 0);
     return id;
   }
 
@@ -12000,7 +12371,11 @@ struct GpuModel {
   // sm_nh（Target Verify 那趟仍要用全局 id 列表）。无修正的日常请求零拷贝
   // 直接扫 x_dv。候选溢出时返回 false，调用方回退全词表 gemv + dense 采样。
   bool sms_topk_rows_dv(float* x_dv, int k, int* out_global_ids, float* out_vals) {
-    if (n_dv < k || k <= 0) return false;  // 早退：子表装不下 top_k 直接回退
+    // WP7-4: swallow the sampled-draft sub-vocab (w_dv_sam) through the eff_*
+    // helpers so the fallback and QWENOX_SMS_CHECK agree with the fused path.
+    const int n_dv_eff = eff_n_dv_sam();
+    const std::vector<int>& dv_ids_eff = eff_h_dv_sam_ids();
+    if (n_dv_eff < k || k <= 0) return false;  // 早退：子表装不下 top_k 直接回退
     float* src = x_dv;
     int dv_nb = 0, dv_nh = 0;
     if (sm_nb > 0 || sm_nh > 0) {
@@ -12021,18 +12396,18 @@ struct GpuModel {
       h_dv_cv.clear();
       for (int i = 0; i < sm_nb; i++) {
         const int gid = ci_ptr[i];
-        auto it = std::lower_bound(h_dv_ids.begin(), h_dv_ids.end(), gid);
-        if (it != h_dv_ids.end() && *it == gid) {
-          h_dv_ci.push_back((int)(it - h_dv_ids.begin()));
+        auto it = std::lower_bound(dv_ids_eff.begin(), dv_ids_eff.end(), gid);
+        if (it != dv_ids_eff.end() && *it == gid) {
+          h_dv_ci.push_back((int)(it - dv_ids_eff.begin()));
           h_dv_cv.push_back(cv_ptr[i]);
         }
       }
       dv_nb = (int)h_dv_ci.size();
       for (int i = 0; i < sm_nh; i++) {
         const int gid = ci_ptr[sm_nb + i];
-        auto it = std::lower_bound(h_dv_ids.begin(), h_dv_ids.end(), gid);
-        if (it != h_dv_ids.end() && *it == gid) {
-          h_dv_ci.push_back((int)(it - h_dv_ids.begin()));
+        auto it = std::lower_bound(dv_ids_eff.begin(), dv_ids_eff.end(), gid);
+        if (it != dv_ids_eff.end() && *it == gid) {
+          h_dv_ci.push_back((int)(it - dv_ids_eff.begin()));
           h_dv_cv.push_back(cv_ptr[sm_nb + i]);
         }
       }
@@ -12040,7 +12415,7 @@ struct GpuModel {
       // 防患未然：命中数绝不该超过缓冲容量（sm_nb/sm_nh 已在 round_shared
       // 钳制，此处保底）。
       if (dv_nb > SMS_BIAS_CAP || dv_nh > SMS_HIST_CAP) return false;
-      CK(hipMemcpyAsync(d_sm_scratch, x_dv, (size_t)n_dv * 4,
+      CK(hipMemcpyAsync(d_sm_scratch, x_dv, (size_t)n_dv_eff * 4,
                         hipMemcpyDeviceToDevice, g_str));
       if (dv_nb) {
         CK(hipMemcpyAsync(d_sm_dv_bids, h_dv_ci.data(), dv_nb * 4,
@@ -12055,11 +12430,11 @@ struct GpuModel {
                           hipMemcpyHostToDevice, g_str));
       }
       k_corr_apply<<<dim3(1, 1), 256, 0, g_str>>>(
-          d_sm_scratch, n_dv, d_sm_dv_bids, d_sm_dv_bvals, dv_nb, d_sm_dv_hids,
+          d_sm_scratch, n_dv_eff, d_sm_dv_bids, d_sm_dv_bvals, dv_nb, d_sm_dv_hids,
           d_sm_dv_hvals, dv_nh, nullptr, nullptr, nullptr, sm_pcap, sm_repeat);
       src = d_sm_scratch;
     }
-    const int dvn = n_dv;
+    const int dvn = n_dv_eff;
     k_tk_init<<<1, 32, 0, g_str>>>(d_sm_ctrl, k);
     CK(hipMemsetAsync(d_sm_hist, 0, 4096 * sizeof(unsigned), g_str));
     k_tk_hist<0><<<dim3(8, 1), 256, 0, g_str>>>(src, dvn, dvn, d_sm_ctrl, d_sm_hist);
@@ -12099,7 +12474,7 @@ struct GpuModel {
       return ids[a] < ids[b];
     });
     for (int j = 0; j < k; j++) {
-      out_global_ids[j] = h_dv_ids[ids[ord[(size_t)j]]];
+      out_global_ids[j] = dv_ids_eff[ids[ord[(size_t)j]]];
       out_vals[j] = vals[ord[(size_t)j]];
     }
     return true;
@@ -12150,11 +12525,14 @@ struct GpuModel {
     // 对照 —— 绝不把 packed 子表 logits 当全词表行读。
     std::vector<float> v;
     if (draft && dv_subtable) {
-      std::vector<float> v_dv((size_t)n_dv);
-      CK(hipMemcpy(v_dv.data(), d_logits, (size_t)n_dv * 4,
+      const int n_dv_eff = eff_n_dv_sam();
+      const std::vector<int>& dv_ids_eff = eff_h_dv_sam_ids();
+      std::vector<float> v_dv((size_t)n_dv_eff);
+      CK(hipMemcpy(v_dv.data(), d_logits, (size_t)n_dv_eff * 4,
                    hipMemcpyDeviceToHost));
       v.assign((size_t)g_cfg.vocab, -INFINITY);
-      for (int i = 0; i < n_dv; i++) v[(size_t)h_dv_ids[i]] = v_dv[(size_t)i];
+      for (int i = 0; i < n_dv_eff; i++)
+        v[(size_t)dv_ids_eff[i]] = v_dv[(size_t)i];
     } else {
       const float* src =
           draft ? d_logits : d_logits_b + (size_t)row * g_cfg.vocab;
@@ -13663,10 +14041,10 @@ struct GpuModel {
       // path remains as fallback (QWENOX_SMS_GPU=0, top_k unset/>64, overflow).
       const bool smg = sms_gpu_active(sampler) && sms_round_shared(sampler);
       // QDV1 采样起草（QWENOX_QDV1_SAMPLE，默认关闭，=1 启用）：草稿头只算
-      // n_dv 子表 logits，GPU top-k 在子表上跑后映射回全局 id。
-      // n_dv < top_k 时子表装不下，直接回退全词表路线（sms_topk_rows_dv 早退）。
+      // eff_n_dv_sam() 子表 logits，GPU top-k 在子表上跑后映射回全局 id。
+      // 子表 < top_k 时装不下，直接回退全词表路线（sms_topk_rows_dv 早退）。
       const bool dv_sam =
-          smg && n_dv >= sampler.top_k && ([] { const char* e = getenv("QWENOX_QDV1_SAMPLE"); return e && e[0] != '\0' && e[0] != '0'; }());
+          smg && eff_n_dv_sam() >= sampler.top_k && ([] { const char* e = getenv("QWENOX_QDV1_SAMPLE"); return e && e[0] != '\0' && e[0] != '0'; }());
       std::vector<typename Sampler::SDist> q_sd(smg ? g : 0);
       std::vector<char> q_sparse(g, 0);
       float msc_prev = 1.f;
@@ -13675,8 +14053,18 @@ struct GpuModel {
         bool dv_step = false;  // 本步真实走了 QDV1 子表（sms_prep 校验用）
         if (smg) {
           mtp_step(j ? d_mR : d_R, j ? drafts[j - 1] : cur, nullptr, false,
-                   nullptr, nullptr, dv_sam);
-          if (dv_sam) {
+                   nullptr, nullptr, dv_sam, sampler.top_k);
+          if (mtp_tk1_done_) {
+            // WP7-4 快路径：mtp_step 已把精确 top-k 直接写进 pinned p_tk1_*，
+            // 只需一次流同步取回（跳过 sms_topk_rows / sms_topk_rows_dv）。
+            CK(hipStreamSynchronize(g_str));
+            const int tk = sampler.top_k;
+            memcpy(sms_out_ids.data(), p_tk1_ids, (size_t)tk * 4);
+            memcpy(sms_out_vals.data(), p_tk1_vals, (size_t)tk * 4);
+            mtp_tk1_done_ = false;
+            dense = false;
+            dv_step = dv_sam;
+          } else if (dv_sam) {
             if (sms_topk_rows_dv(d_logits, sampler.top_k, sms_out_ids.data(),
                                  sms_out_vals.data())) {
               dense = false;
@@ -14393,9 +14781,9 @@ struct GpuModel {
         // QDV1 采样起草（QWENOX_QDV1_SAMPLE，默认关闭，=1 启用）：只跑串行
         // 草稿步（src == d_logits 的子表 logits）；C7 合批步已是全词表
         // gemm，src != d_logits 时保持原路线不变。
-        // n_dv < top_k 时子表装不下，直接回退全词表路线。
+        // eff_n_dv_sam() < top_k 时子表装不下，直接回退全词表路线。
         const bool dv_sam =
-            smg && n_dv >= sampler.top_k && ([] { const char* e = getenv("QWENOX_QDV1_SAMPLE"); return e && e[0] != '\0' && e[0] != '0'; }());
+            smg && eff_n_dv_sam() >= sampler.top_k && ([] { const char* e = getenv("QWENOX_QDV1_SAMPLE"); return e && e[0] != '\0' && e[0] != '0'; }());
         auto draw = [&](int j, const float* src) -> bool {
           bool dense = true;
           bool dv_step = false;  // 本步真实走了 QDV1 子表（sms_prep 校验用）
@@ -14403,17 +14791,31 @@ struct GpuModel {
             // A batched step runs between peers' rounds: re-upload this
             // request's correction lists first (no-op without bias/penalties).
             if (src != d_logits) sms_round_shared(sampler);
-            const bool rows_dv = dv_sam && src == d_logits;
-            const bool got =
-                rows_dv
-                    ? sms_topk_rows_dv(const_cast<float*>(src), sampler.top_k,
-                                       sms_out_ids.data(), sms_out_vals.data())
-                    : sms_topk_rows(const_cast<float*>(src), g_cfg.vocab, 1,
-                                    sampler.top_k, false, sms_out_ids.data(),
-                                    sms_out_vals.data());
-            // QDV1 子表步：sms_prep 的 QWENOX_SMS_CHECK 按 n_dv 子表 logits +
-            // -INFINITY 散射还原全词表后对照（见 sms_prep）。
-            dv_step = rows_dv && got;
+            bool got = false;
+            if (src == d_logits && mtp_tk1_done_) {
+              // WP7-4 快路径：串行草稿步的 mtp_step 已把精确 top-k 写进
+              // pinned p_tk1_*，一次流同步取回即完成（跳过 sms_topk_rows/
+              // sms_topk_rows_dv；C7 合批 src != d_logits 时不会命中）。
+              CK(hipStreamSynchronize(g_str));
+              const int tk = sampler.top_k;
+              memcpy(sms_out_ids.data(), p_tk1_ids, (size_t)tk * 4);
+              memcpy(sms_out_vals.data(), p_tk1_vals, (size_t)tk * 4);
+              mtp_tk1_done_ = false;
+              dv_step = dv_sam;
+              got = true;
+            } else {
+              const bool rows_dv = dv_sam && src == d_logits;
+              got =
+                  rows_dv
+                      ? sms_topk_rows_dv(const_cast<float*>(src), sampler.top_k,
+                                         sms_out_ids.data(), sms_out_vals.data())
+                      : sms_topk_rows(const_cast<float*>(src), g_cfg.vocab, 1,
+                                      sampler.top_k, false, sms_out_ids.data(),
+                                      sms_out_vals.data());
+              // QDV1 子表步：sms_prep 的 QWENOX_SMS_CHECK 按 eff_n_dv_sam() 子表
+              // logits + -INFINITY 散射还原全词表后对照（见 sms_prep）。
+              dv_step = rows_dv && got;
+            }
             if (got) {
               dense = false;
             } else {
@@ -14474,7 +14876,7 @@ struct GpuModel {
         for (int j = 0; j < gd; j++) {
           if (smg)
             mtp_step(j ? d_mR : d_R, j ? drafts[j - 1] : cur, nullptr, false,
-                     nullptr, nullptr, dv_sam);
+                     nullptr, nullptr, dv_sam, sampler.top_k);
           else
             mtp_step(j ? d_mR : d_R, j ? drafts[j - 1] : cur, &q_rows[j]);
           const bool more = draw(j, smg ? d_logits : nullptr);

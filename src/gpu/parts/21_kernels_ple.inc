@@ -574,3 +574,190 @@ static void top1_prob_enq(const float* x, int n, float* out_dev,
 __global__ void k_dv_map(const int* __restrict__ ids, int* __restrict__ io) {
   *io = ids[*io];
 }
+
+// [sms-topk1-begin] (WP7-4: capture-safe single-pass exact top-k, 1 <= k <= 64)
+// Two fixed-grid kernels fused into the sampled MTP draft step at the tail of
+// mtp_g_exec_[ti][1..2]. k is read from the *d_k device scalar set by the step's
+// I32Set, so the same captured grid is a ~1 us no-op when *d_k <= 0 or > 64 and
+// the exact top-k otherwise. Output order matches sms_topk_rows / the host
+// truncation sort exactly: (value desc, id asc), including IEEE ties such as
+// -0.0f == +0.0f (smaller id wins) and genuine -INFINITY rows.
+static constexpr int kSmsTk1Blocks = 64;
+static constexpr int kSmsTk1MaxK = 64;
+static constexpr int kSmsTk1Slice = 4096;  // 64 * 4096 = 262144 >= any vocab
+
+// Total order (va desc, ia asc) with an empty sentinel (ia == INT_MAX). Empty
+// sentinels sort below every real element, so a partially filled block never
+// leaks garbage ids into stage 2.
+__device__ __forceinline__ bool tk1_better(float va, int ia, float vb, int ib) {
+  if (ib == INT_MAX) return ia != INT_MAX;
+  if (ia == INT_MAX) return false;
+  return (va != vb) ? (va > vb) : (ia < ib);
+}
+
+// Stage 1: each of the 64 blocks reduces one contiguous <= 4096-element slice
+// to its k best (val, id) pairs via k serial in-LDS tournaments. Every input
+// element is read exactly once (coalesced). 32 KiB LDS -> 2 blocks/CU.
+__global__ void k_sms_topk1_s1(const float* __restrict__ x, int n,
+                               const int* __restrict__ d_k,
+                               float* __restrict__ cand_v,
+                               int* __restrict__ cand_i) {
+  const int k = *d_k;
+  if (k <= 0 || k > kSmsTk1MaxK) return;
+  __shared__ float sv[kSmsTk1Slice];
+  __shared__ int si[kSmsTk1Slice];
+  __shared__ float wv[8];
+  __shared__ int wi[8], wpos[8];
+  const int chunk = (n + kSmsTk1Blocks - 1) / kSmsTk1Blocks;
+  const int lo = blockIdx.x * chunk;
+  const int cnt = min(chunk, max(0, n - lo));
+  for (int j = threadIdx.x; j < kSmsTk1Slice; j += 256) {
+    if (j < cnt) {
+      sv[j] = x[lo + j];
+      si[j] = lo + j;
+    } else {
+      sv[j] = -INFINITY;
+      si[j] = INT_MAX;
+    }
+  }
+  __syncthreads();
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  for (int t = 0; t < k; t++) {
+    float bv = -INFINITY;
+    int bi = INT_MAX, bpos = -1;
+    for (int j = threadIdx.x; j < cnt; j += 256)
+      if (tk1_better(sv[j], si[j], bv, bi)) {
+        bv = sv[j];
+        bi = si[j];
+        bpos = j;
+      }
+    for (int off = 16; off > 0; off >>= 1) {
+      const float tv = __shfl_xor(bv, off, 32);
+      const int ti = __shfl_xor(bi, off, 32);
+      const int tp = __shfl_xor(bpos, off, 32);
+      if (tk1_better(tv, ti, bv, bi)) {
+        bv = tv;
+        bi = ti;
+        bpos = tp;
+      }
+    }
+    if (lane == 0) {
+      wv[w] = bv;
+      wi[w] = bi;
+      wpos[w] = bpos;
+    }
+    __syncthreads();
+    // Cross-wave combine over wave 0's 8 lanes. All 32 lanes of wave 0 run the
+    // shuffles; lanes 8..31 hold the empty sentinel so they never win.
+    bv = -INFINITY;
+    bi = INT_MAX;
+    bpos = -1;
+    if (threadIdx.x < 8) {
+      bv = wv[threadIdx.x];
+      bi = wi[threadIdx.x];
+      bpos = wpos[threadIdx.x];
+    }
+    for (int off = 4; off > 0; off >>= 1) {
+      const float tv = __shfl_xor(bv, off, 32);
+      const int ti = __shfl_xor(bi, off, 32);
+      const int tp = __shfl_xor(bpos, off, 32);
+      if (tk1_better(tv, ti, bv, bi)) {
+        bv = tv;
+        bi = ti;
+        bpos = tp;
+      }
+    }
+    if (threadIdx.x == 0) {
+      cand_v[blockIdx.x * kSmsTk1MaxK + t] = bv;
+      cand_i[blockIdx.x * kSmsTk1MaxK + t] = bi;
+      if (bpos >= 0) {
+        sv[bpos] = -INFINITY;  // retire the winner for the next tournament
+        si[bpos] = INT_MAX;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Stage 2: reduce the 64 * k candidates (k per stage-1 block) to the final k,
+// mapping subtable ids to global ids on the fly, and write the sorted winners
+// straight into the pinned host out_ids/out_vals. Single fixed grid; a *d_k
+// gate < 0 exits on line 1 just like stage 1.
+__global__ void k_sms_topk1_s2(const float* __restrict__ cand_v,
+                               const int* __restrict__ cand_i,
+                               const int* __restrict__ d_k,
+                               const int* __restrict__ dv_ids,
+                               int* __restrict__ out_ids,
+                               float* __restrict__ out_vals) {
+  const int k = *d_k;
+  if (k <= 0 || k > kSmsTk1MaxK) return;
+  __shared__ float sv[kSmsTk1Blocks * kSmsTk1MaxK];
+  __shared__ int si[kSmsTk1Blocks * kSmsTk1MaxK];
+  __shared__ float wv[8];
+  __shared__ int wi[8], wpos[8];
+  const int cnt = kSmsTk1Blocks * k;
+  for (int idx = threadIdx.x; idx < cnt; idx += 256) {
+    const int b = idx / k, r = idx - b * k;
+    float v = cand_v[b * kSmsTk1MaxK + r];
+    int id = cand_i[b * kSmsTk1MaxK + r];
+    if (id != INT_MAX && dv_ids != nullptr) id = dv_ids[id];
+    sv[idx] = v;
+    si[idx] = id;
+  }
+  __syncthreads();
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  for (int t = 0; t < k; t++) {
+    float bv = -INFINITY;
+    int bi = INT_MAX, bpos = -1;
+    for (int j = threadIdx.x; j < cnt; j += 256)
+      if (tk1_better(sv[j], si[j], bv, bi)) {
+        bv = sv[j];
+        bi = si[j];
+        bpos = j;
+      }
+    for (int off = 16; off > 0; off >>= 1) {
+      const float tv = __shfl_xor(bv, off, 32);
+      const int ti = __shfl_xor(bi, off, 32);
+      const int tp = __shfl_xor(bpos, off, 32);
+      if (tk1_better(tv, ti, bv, bi)) {
+        bv = tv;
+        bi = ti;
+        bpos = tp;
+      }
+    }
+    if (lane == 0) {
+      wv[w] = bv;
+      wi[w] = bi;
+      wpos[w] = bpos;
+    }
+    __syncthreads();
+    bv = -INFINITY;
+    bi = INT_MAX;
+    bpos = -1;
+    if (threadIdx.x < 8) {
+      bv = wv[threadIdx.x];
+      bi = wi[threadIdx.x];
+      bpos = wpos[threadIdx.x];
+    }
+    for (int off = 4; off > 0; off >>= 1) {
+      const float tv = __shfl_xor(bv, off, 32);
+      const int ti = __shfl_xor(bi, off, 32);
+      const int tp = __shfl_xor(bpos, off, 32);
+      if (tk1_better(tv, ti, bv, bi)) {
+        bv = tv;
+        bi = ti;
+        bpos = tp;
+      }
+    }
+    if (threadIdx.x == 0) {
+      out_ids[t] = bi;
+      out_vals[t] = bv;
+      if (bpos >= 0) {
+        sv[bpos] = -INFINITY;
+        si[bpos] = INT_MAX;
+      }
+    }
+    __syncthreads();
+  }
+}
+// [sms-topk1-end]

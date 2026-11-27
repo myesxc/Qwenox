@@ -596,6 +596,8 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
         "PLE_MAP", "WIN_PLE_PREFETCH", "WIN_PLE_WSEX",
         "NGRAM_SNAP", "NGRAM_VGRAPH", "MTP_GRAPH",
         "Q8_PREFILL_RATIO", "CKPT_MIN_GAP",
+        "WIN_POWER_BOOST", "PLE_MAP_WSEX", "LT_COARSE", "LT_PREWARM",
+        "SMS_TOPK1_FAST", "QDV1_SAMPLE_DTYPE",
     };
     for (const char* k : kExtKeys) ext_forward(k);
     if (ngram_off) {
