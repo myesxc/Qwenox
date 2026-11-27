@@ -73,6 +73,19 @@ static int parse_nonneg_int_env(const char* name, int defval) {
 static int q8_prefill_ratio_env() {
   return parse_nonneg_int_env("QWENOX_Q8_PREFILL_RATIO", 72);  // 0 = legacy fixed min only
 }
+// Tight upper bound on base+P where P >= (base+P)/ratio can hold for P <= bc.
+// Integer division (base+P)/ratio <= bc  <=>  base+P <= (bc+1)*ratio - 1.
+static size_t q8_prefill_expand_rows(size_t mc, size_t bc, int ratio) {
+  const size_t full = (mc + 3) & ~(size_t)3;
+  if (ratio <= 0 || bc == 0) return full;
+  const uint64_t r = (uint64_t)ratio;
+  const uint64_t b1 = (uint64_t)bc + 1;
+  if (b1 > UINT64_MAX / r) return full;
+  const uint64_t max_n = b1 * r - 1;
+  const uint64_t aligned = (max_n + 3) & ~(uint64_t)3;
+  if (aligned >= (uint64_t)full) return full;
+  return std::max<size_t>(4, (size_t)aligned);
+}
 static int ckpt_min_gap_env() {
   return parse_nonneg_int_env("QWENOX_CKPT_MIN_GAP", 64);  // 0 = legacy no debounce
 }

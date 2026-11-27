@@ -613,6 +613,7 @@ struct GpuModel {
                           !env_zero("QWENOX_QSA_UNION");
   int q8_prefill_min = q8_prefill_min_env();
   int q8_prefill_ratio = q8_prefill_ratio_env();
+  size_t q8_expand_rows = 0;
   uint16_t* d_ublk = nullptr;  // [ngroups][QSA_UCAP] 并集块号
   uint16_t* d_umask = nullptr; // [ngroups][QSA_UCAP] 4 query x 4 slot 掩码
   int* d_ucount = nullptr;     // [ngroups] 并集块数（含 pad，4 的倍数）
@@ -1550,11 +1551,14 @@ struct GpuModel {
       fprintf(stderr, "kv: q8g32, 34 bytes/32 elements, K+V %.3f GiB; dequantize on load\n",
               2.0 * kv_nl * kv_layer_rows * KV_Q8_ROW_BYTES / (1ull << 30));
       if (q8_prefill_expand) {
-        const size_t rows = ((size_t)maxctx + 3) & ~(size_t)3;
+        const size_t rows = q8_prefill_expand_rows((size_t)maxctx, (size_t)maxbatch_cap,
+                                                   q8_prefill_ratio);
+        q8_expand_rows = rows;
         DALLOC(&d_q8pk, rows * 512 * 2);
         DALLOC(&d_q8pvt, rows * 512 * 2);
-        fprintf(stderr, "kv: Q8 prefill expand K+Vt scratch %.3f GiB, min=%d, ratio=%d, union=%d\n",
-                2.0 * rows * 512 * 2 / (1ull << 30), q8_prefill_min, q8_prefill_ratio,
+        fprintf(stderr,
+                "kv: Q8 prefill expand K+Vt scratch %.3f GiB (%zu rows), min=%d, ratio=%d, union=%d\n",
+                2.0 * rows * 512 * 2 / (1ull << 30), rows, q8_prefill_min, q8_prefill_ratio,
                 (int)q8_prefill_union);
       }
     } else if (qsa_kv_fp32) {
@@ -6946,6 +6950,7 @@ struct GpuModel {
             ? std::max(q8_prefill_min, int((int64_t(base) + P) / q8_prefill_ratio))
             : q8_prefill_min;
         const bool expand = q8_prefill_expand && P >= q8_eff_min &&
+                            (size_t)(base + P) <= q8_expand_rows &&
                             !vseg && !dvb && !defer_attn && !state_only &&
                             !slot_spec_snap(bs) && !slot_ngram_verify_active(bs);
         if (expand) {
@@ -12444,12 +12449,12 @@ struct GpuModel {
                                      : conf_truncate(g, gd, th, d_arr);
   }
   // QWENOX_SAMPLED_GATE=t1[,t2]（上游 HALOGEN_SAMPLED_GATE 口径，默认
-  // 0.95,0.98 与上游一致）：第二个草稿需第一次抽中的概率 >= t1，第三个起
+  // 0.80,0.88 与 service.conf 一致）：第二个草稿需第一次抽中的概率 >= t1，第三个起
   // 各需前一次抽中 >= t2。显式 0 = 关（退回 spec_conf 的 top-1 阈值）。
   // 值 "cost" 只启用采样 cost 门；QWENOX_MTP_GATE_RULE=cost 两种模式都启用。
   static float sampled_gate(int k) {
     static const std::pair<float, float> v = [] {
-      float a = 0.95f, b = 0.98f;
+      float a = 0.80f, b = 0.88f;
       if (const char* e = getenv("QWENOX_SAMPLED_GATE")) {
         if (sscanf(e, "%f,%f", &a, &b) >= 1) {
           a = std::max(0.f, std::min(1.f, a));

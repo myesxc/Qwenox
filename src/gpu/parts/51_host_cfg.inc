@@ -3432,6 +3432,9 @@ struct Conn {
 static void gen_one(GpuModel& m, Conn& c, GenReq g,
                     std::vector<std::vector<float>> vpatches,
                     const kvsnap::Cfg& kvs) {
+#ifdef _WIN32
+  OsActiveInferenceGuard win_active_guard;  // 推理期间保持 ES_SYSTEM_REQUIRED
+#endif
   hip_use_selected_device();
   kvsnap::Turn kv_turn;  // KVSYNC waits for this turn's SSD commit
   const std::atomic<bool>& cancel = c.cancel;

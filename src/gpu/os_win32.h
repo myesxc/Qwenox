@@ -419,3 +419,68 @@ static inline std::string os_last_error(const char* what) {
   while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
   return s;
 }
+
+// ---------- Windows 电源与推理活性 ----------
+// QWENOX_WIN_POWER_BOOST=0 关闭；其它值或未设置一律开启（首调后缓存）。
+static inline bool os_win_power_boost_on() {
+  static const bool on = [] {
+    const char* e = getenv("QWENOX_WIN_POWER_BOOST");
+    return !(e && !strcmp(e, "0"));
+  }();
+  return on;
+}
+
+struct Win32PowerThrottlingState {
+  ULONG Version;
+  ULONG ControlMask;
+  ULONG StateMask;
+};
+
+// 关闭 Windows 11 24H2 的 EcoQoS / 后台执行节流，避免推理被降频；再用运行时
+// 加载的 SetProcessInformation（旧 SDK 可能没有该 API 或结构体，动态加载更稳）。
+// 仅显式开启时执行一次，普通推理路径零开销。
+static inline void os_win_power_boost_init() {
+  if (!os_win_power_boost_on()) return;
+  using PfnSetProcInfo = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+  static const PfnSetProcInfo fn = [] {
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    return k32 ? (PfnSetProcInfo)GetProcAddress(k32, "SetProcessInformation") : nullptr;
+  }();
+  if (fn) {
+    Win32PowerThrottlingState st;
+    st.Version = 1;
+    st.ControlMask = 1;  // PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    st.StateMask = 0;    // 0 -> 关闭 execution-speed 节流
+    fn(GetCurrentProcess(), 4 /*ProcessPowerThrottling*/, &st, (DWORD)sizeof st);
+  }
+  const DWORD cls = GetPriorityClass(GetCurrentProcess());
+  if (cls == IDLE_PRIORITY_CLASS || cls == BELOW_NORMAL_PRIORITY_CLASS ||
+      cls == NORMAL_PRIORITY_CLASS)
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+}
+
+// 逐线程 RAII 守卫：Win32 的 SetThreadExecutionState 是逐线程状态（内核自动跨全系统
+// 线程引用计数），因此必须由同一工作线程成对设置与清除；同时关闭该工作线程的
+// ThreadPowerThrottling（EcoQoS），且永不使用 ES_DISPLAY_REQUIRED（避免亮屏）。
+struct OsActiveInferenceGuard {
+  bool armed = false;
+  OsActiveInferenceGuard() {
+    if (!os_win_power_boost_on()) return;
+    using PfnSetThreadInfo = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+    static const PfnSetThreadInfo fn_thr = [] {
+      HMODULE k32 = GetModuleHandleA("kernel32.dll");
+      return k32 ? (PfnSetThreadInfo)GetProcAddress(k32, "SetThreadInformation") : nullptr;
+    }();
+    if (fn_thr) {
+      Win32PowerThrottlingState st{1, 1 /*THREAD_POWER_THROTTLING_EXECUTION_SPEED*/, 0};
+      fn_thr(GetCurrentThread(), 1 /*ThreadPowerThrottling*/, &st, (DWORD)sizeof st);
+    }
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    armed = true;
+  }
+  ~OsActiveInferenceGuard() {
+    if (armed) SetThreadExecutionState(ES_CONTINUOUS);
+  }
+  OsActiveInferenceGuard(const OsActiveInferenceGuard&) = delete;
+  OsActiveInferenceGuard& operator=(const OsActiveInferenceGuard&) = delete;
+};

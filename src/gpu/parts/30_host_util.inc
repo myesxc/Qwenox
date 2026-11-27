@@ -283,7 +283,7 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
     add(nkv * kv_rows * KV_Q8_ROW_BYTES);  // K, including per-group scales
     add(nkv * kv_rows * KV_Q8_ROW_BYTES);  // V; no full-size BF16 twin
     if (q8_prefill_expand_env()) {
-      const size_t rows = (mc + 3) & ~(size_t)3;
+      const size_t rows = q8_prefill_expand_rows(mc, std::min(mc, BP), q8_prefill_ratio_env());
       add(rows * 512 * 2);  // one layer's BF16 K
       add(rows * 512 * 2);  // one layer's transposed BF16 V
       const char* u = getenv("QWENOX_QSA_UNION");
@@ -442,10 +442,12 @@ static void devarena_init(const Checkpoint& ck, int maxctx) {
   // VisionTower::ensure 从 arena 一次性预留 kVisionMaxPatches 规模的工作区
   // （约 1.02 GiB，31_vision.inc），不再走 arena 外 hipMalloc，64 GiB 显存
   // 机器上视觉准入不再被全局 hip free 卡死。估高部分 + slack 闲置在 arena 里，
-  // estimate 实测偏高 ~0.7 GiB，默认 2 GiB 足够覆盖估算误差 + ViT 预留；
+  // estimate 实测偏高 ~0.7 GiB，默认 0.8 GiB（0.7 + 0.8 = 1.5 GiB）仍装得下
+  // ~1.02 GiB 的 ViT 预留，同时比旧 2 GiB 省下 1.20 GiB 专用显存，降低桌面
+  // 负载下的 WDDM spillover；
   // service.conf ARENA_SLACK_GB 可调（调小到 1 以下时视觉可能回退 hipMalloc
   // 并恢复旧的 free 卡准入行为）。
-  double slack_gb = 2.0, cap_gb = 95.0;  // bigalloc 实测 95 GiB 成功 / 96 失败
+  double slack_gb = 0.8, cap_gb = 95.0;  // bigalloc 实测 95 GiB 成功 / 96 失败
   if (const char* e = getenv("QWENOX_ARENA_SLACK_GB")) slack_gb = atof(e);
   if (const char* e = getenv("QWENOX_ARENA_CAP_GB")) cap_gb = atof(e);
   size_t target = need + (size_t)(slack_gb * 1073741824.0);

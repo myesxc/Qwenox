@@ -167,6 +167,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "WSAStartup failed\n");
     return 1;
   }
+  os_win_power_boost_init();
 #endif
   if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
     printf("qwenox-engine %s\n", QWENOX_VERSION_FULL);
