@@ -67,6 +67,7 @@ $defaults = [ordered]@{
     SE_PAR_V = '1'
     DRAFTER = 'chain'
     SPEC_CONF = '0.9'
+    GREEDY_CONF = '0.65'
     SAMPLED_GATE = '0.80,0.88'
     PREFILL_RESUME = '1'
     PREFILL_RESUME_STEP = '65536'
@@ -131,8 +132,8 @@ foreach ($entry in $defaults.GetEnumerator()) {
         'DRAFTER' {
             if ($value -notin 'chain', 'serial', 'mtp') { throw 'DRAFTER 必须为 chain、serial 或 mtp。' }
         }
-        'SPEC_CONF' {
-            if ($value -notmatch '^(0(\.[0-9]+)?|1(\.0+)?)$') { throw 'SPEC_CONF 必须在 0 到 1 之间。' }
+        { $_ -in 'SPEC_CONF', 'GREEDY_CONF' } {
+            if ($value -notmatch '^(0(\.[0-9]+)?|1(\.0+)?)$') { throw ($entry.Key + ' 必须在 0 到 1 之间。') }
         }
         'SAMPLED_GATE' {
             if ($value -ne 'cost') {

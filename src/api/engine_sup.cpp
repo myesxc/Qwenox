@@ -586,7 +586,7 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
         "PREFILL_RESUME", "PREFILL_RESUME_STEP", "PREFILL_RESUME_MS",
         "RCKPT_RESUME_MIN",
         "DECODE_PF", "DECODE_PF_BLOCKS", "SE_PAR", "SE_PAR_V",
-        "SPEC_CONF", "SAMPLED_GATE",
+        "SPEC_CONF", "GREEDY_CONF", "SAMPLED_GATE",
         "QDV1", "QDV1_DTYPE", "QDV1_SAMPLE",
         "VGRAPH", "VGRAPH_UNI", "VGRAPH_PLE_ZC",
         "INDEX_POS_FAST", "INDEX_BATCH_FAST",
