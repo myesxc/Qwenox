@@ -574,6 +574,9 @@ int main(int argc, char** argv) {
       const int warm_p = getenv("QWENOX_NOWARMUP") ? 1024 : m.maxbatch;
       std::vector<int> warm((size_t)std::min(warm_p, m.maxbatch_cap), 0);
       m.prefill_batch(warm);
+      // WP7-3: warm every power-of-2 lt_bucket (P=1024 was just covered above)
+      // plus the rocBLAS indexer sgemm, still under startup disk-idle time.
+      m.prewarm_prefill_buckets();
       m.reset_state();
     }
     memstats_log("ready");

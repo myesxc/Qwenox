@@ -4621,6 +4621,23 @@ struct GpuModel {
     return total ? 1 : 0;
   }
 
+  // WP7-3: ceil P onto the hipBLASLt algo bucket. Exact-P when QWENOX_LT_BUCKET=0;
+  // legacy 64/256 stepping otherwise. QWENOX_LT_COARSE=1 (default) goes
+  // power-of-2 {64..4096} so the handful of startup prewarm shapes cover every
+  // arrival length. Shared by gemm() and gemm_bf16() so both warm the same keys.
+  int lt_bucket_P(int P) const {
+    static const bool lt_bucket = [] {
+      const char* s = getenv("QWENOX_LT_BUCKET");
+      return !s || strcmp(s, "0") != 0;
+    }();
+    static const bool lt_coarse = !env_zero("QWENOX_LT_COARSE");
+    if (!lt_bucket) return P;
+    if (!lt_coarse) return P < 1024 ? ((P + 63) / 64) * 64 : ((P + 255) / 256) * 256;
+    for (int b : {64, 128, 256, 512, 1024, 2048, 4096})
+      if (P <= b) return b;
+    return ((P + 1023) / 1024) * 1024;
+  }
+
   void gemm(const WView& w, const float* x, float* y, int P, uint64_t xstride = 0,
             const uint16_t* xbf = nullptr) {
     auto pt0 = std::chrono::steady_clock::now();
@@ -4886,13 +4903,7 @@ struct GpuModel {
     // built per exact P (host-only, no sync). The heuristic runs with Pb
     // layouts so the pick is uniform within a bucket (deterministic per P).
     // QWENOX_LT_BUCKET=0 restores exact-P selection.
-    static const bool lt_bucket = [] {
-      const char* s = getenv("QWENOX_LT_BUCKET");
-      return !s || strcmp(s, "0") != 0;
-    }();
-    const int Pb = !lt_bucket ? P
-                   : P < 1024  ? ((P + 63) / 64) * 64
-                               : ((P + 255) / 256) * 256;
+    const int Pb = lt_bucket_P(P);
     uint64_t key = (N << 40) ^ (K << 20) ^ (uint64_t)P;
     auto it = lt_algos.find(key);
     if (it == lt_algos.end()) {
@@ -5016,6 +5027,7 @@ struct GpuModel {
   void gemm_bf16(const __hip_bfloat16* A, const __hip_bfloat16* B, void* C,
                  int N, int K, int P, bool outbf16) {
     float one = 1.f, zero = 0.f;
+    const int Pb = lt_bucket_P(P);
     uint64_t key = (1ULL << 62) ^ ((uint64_t)outbf16 << 63) ^ ((uint64_t)N << 40) ^
                    ((uint64_t)K << 20) ^ (uint64_t)P;
     auto it = lt_algos.find(key);
@@ -5039,17 +5051,37 @@ struct GpuModel {
           sizeof(lt_ws_bytes));
       hipblasLtMatmulHeuristicResult_t hres[8];
       int nres = 0;
-      hipblasLtMatmulAlgoGetHeuristic(lth, e.opd, e.Al, e.Bl, e.Cl, e.Dl, pref,
-                                      8, hres, &nres);
-      if (nres <= 0) {
-        fprintf(stderr, "moe_lt: no algo for N=%d K=%d P=%d\n", N, K, P);
-        exit(1);
+      const uint64_t bkey = (1ULL << 62) ^ ((uint64_t)outbf16 << 63) ^
+                            ((uint64_t)N << 40) ^ ((uint64_t)K << 20) ^
+                            (uint64_t)Pb;
+      auto bt = lt_buckets.find(bkey);
+      if (bt != lt_buckets.end()) {
+        e.algo = bt->second;  // validated / warmed at the bucket's first P
+      } else {
+        // Heuristic on bucket layouts so the pick is uniform within Pb; no
+        // validation sync (the per-layer expert loop must not stall), same
+        // index-4-then-0 trust as before, now shared across the bucket and
+        // prewarmed by prewarm_prefill_buckets() under QWENOX_MOE_LT.
+        hipblasLtMatrixLayout_t bBl, bCl, bDl;
+        hipblasLtMatrixLayoutCreate(&bBl, HIP_R_16BF, K, Pb, K);
+        hipblasLtMatrixLayoutCreate(&bCl, dtout, N, Pb, N);
+        hipblasLtMatrixLayoutCreate(&bDl, dtout, N, Pb, N);
+        hipblasLtMatmulAlgoGetHeuristic(lth, e.opd, e.Al, bBl, bCl, bDl, pref,
+                                        8, hres, &nres);
+        hipblasLtMatrixLayoutDestroy(bBl);
+        hipblasLtMatrixLayoutDestroy(bCl);
+        hipblasLtMatrixLayoutDestroy(bDl);
+        if (nres <= 0) {
+          fprintf(stderr, "moe_lt: no algo for N=%d K=%d P=%d\n", N, K, P);
+          exit(1);
+        }
+        int bi = (nres > 4 && hres[4].state == HIPBLAS_STATUS_SUCCESS &&
+                  hres[4].workspaceSize <= lt_ws_bytes)
+                     ? 4
+                     : 0;
+        e.algo = hres[bi].algo;
+        lt_buckets.emplace(bkey, e.algo);
       }
-      int bi = (nres > 4 && hres[4].state == HIPBLAS_STATUS_SUCCESS &&
-                hres[4].workspaceSize <= lt_ws_bytes)
-                   ? 4
-                   : 0;
-      e.algo = hres[bi].algo;
       hipblasLtMatmulPreferenceDestroy(pref);
       it = lt_algos.emplace(key, e).first;
     }
@@ -10040,6 +10072,41 @@ struct GpuModel {
     }
 #endif
     return id;
+  }
+
+  // WP7-3: startup warmup of every (N, K, Pb) hipBLASLt algo bucket plus the
+  // rocBLAS indexer sgemm without running 48 layers or triggering cold PleWin
+  // disk storms. Layer 0 runs every GDN/dense/MoE GEMM shape; layer 3 (first
+  // QSA layer) plus its host-driven indexer covers the QSA shapes. kv_prepare
+  // backs rows 0..pb so no OOB page-table access can happen during the run;
+  // garbage in d_Rb/d_S/d_ring is wiped by the caller's reset_state() right
+  // after. QWENOX_LT_PREWARM=0 turns this off. The P=1024 bucket is already
+  // warmed by the caller's prefill_batch(warm) and is skipped here.
+  void prewarm_prefill_buckets() {
+    if (env_zero("QWENOX_LT_PREWARM")) return;
+    static const int pbs[] = {64, 128, 256, 512, 2048, 4096};
+    for (int pb : pbs) {
+      if (pb > maxbatch_cap) break;  // ascending: the rest also exceed the cap
+      const int wbase = (maxctx >= g_index_first + pb) ? g_index_first : 0;
+      kv_prepare(0, wbase + pb);
+      set_vbase(wbase);
+      ensure_rope_tab(g_cfg.rope_theta, 64);
+      ensure_rope_cs(wbase, pb);
+      xf16_src = nullptr;  // a fresh "batch" invalidates the bf16 conversion cache
+      enq_layer_b(0, pb, false, true, wbase);
+      if (g_cfg.layers > 3) {
+        enq_layer_b(3, pb, false, true, wbase);  // runs norm + qsa_idx_b + QSA + MoE
+      }
+    }
+    if (d_iraw)
+      CK(hipMemsetAsync(d_iraw, 0, (size_t)(g_cfg.layers / 4) * 4 * 128 * 4, g_str));
+    CK(hipStreamSynchronize(g_str));
+    xf16_src = nullptr;
+    injp_cur = -1;
+    injp_for.clear();
+    hcw_site_.clear();
+    ropecs_base_ = -1;
+    ropecs_P_ = -1;
   }
 
   // ---- D2 verify_segments --------------------------------------------------

@@ -221,6 +221,126 @@ static inline void os_prefetch_ple(const uint8_t* const* addrs, size_t n, size_t
     legacy_prefetch();
   }
 }
+
+// PleWin::run's mapped fast path passes row addresses as uint64 VA values.
+// Same WSEX cold-page prefetch core as os_prefetch_ple (QueryWorkingSetEx +
+// std::sort/dedup + cold-page coalescing + PrefetchVirtualMemory, kBatch=512
+// on the stack, zero heap allocs, thread-safe), but reports success instead of
+// absorbing a WSEX failure into the legacy QPC probe: a false return tells the
+// caller to hand the remaining rows to its locked IOCP path.
+static inline bool os_prefetch_ple_u64(const uint64_t* addrs, size_t n, size_t rb) {
+  struct Win32VmRange {
+    void* VirtualAddress;
+    SIZE_T NumberOfBytes;
+  };
+  struct Win32WsExInfo {
+    PVOID VirtualAddress;
+    ULONG_PTR Flags;
+  };
+  static_assert(sizeof(Win32WsExInfo) == sizeof(void*) * 2,
+                "Win32WsExInfo ABI mismatch: PVOID+ULONG_PTR != 2 pointers");
+  using PfnPrefetchVm = BOOL(WINAPI*)(HANDLE, ULONG_PTR, Win32VmRange*, ULONG);
+  using PfnQueryWsEx = BOOL(WINAPI*)(HANDLE, PVOID, DWORD);
+  struct PleEnv {
+    PfnPrefetchVm pfn;
+    PfnQueryWsEx pfn_ws;
+    bool use_wsex;
+  };
+  // 一次解析并缓存：生产路径只付一次 getenv/GetProcAddress 成本
+  static const PleEnv env = []() -> PleEnv {
+    const char* e = getenv("QWENOX_WIN_PLE_PREFETCH");
+    if (e && !strcmp(e, "0")) return {nullptr, nullptr, false};
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    PfnPrefetchVm pf = k32 ? (PfnPrefetchVm)GetProcAddress(k32, "PrefetchVirtualMemory") : nullptr;
+    PfnQueryWsEx qw = nullptr;
+    if (k32) qw = (PfnQueryWsEx)GetProcAddress(k32, "K32QueryWorkingSetEx");
+    if (!qw) {
+      HMODULE ps = LoadLibraryA("psapi.dll");
+      if (ps) qw = (PfnQueryWsEx)GetProcAddress(ps, "QueryWorkingSetEx");
+    }
+    const char* w = getenv("QWENOX_WIN_PLE_WSEX");
+    return {pf, qw, !(w && !strcmp(w, "0"))};
+  }();
+
+  if (!n || !rb) return true;  // nothing to prefetch is a clean success
+  if (!env.pfn || !env.use_wsex || !env.pfn_ws) return false;  // caller falls back
+
+  static constexpr uintptr_t kPage = 4096;
+  static constexpr size_t kBatch = 512;  // stack chunk (PleWin::run uses 256-row batches)
+  Win32WsExInfo ws[kBatch];
+  Win32VmRange cold[kBatch];
+  HANDLE proc = GetCurrentProcess();
+  size_t i = 0;
+  size_t cnt = 0;
+  bool lost = false;  // pfn_ws 某批失败 -> 整体回退（调用方走 IOCP）
+
+  auto flush = [&]() {
+    if (!cnt) return;
+    std::sort(ws, ws + cnt, [](const Win32WsExInfo& a, const Win32WsExInfo& b) {
+      return (uintptr_t)a.VirtualAddress < (uintptr_t)b.VirtualAddress;
+    });
+    size_t uniq = 0;
+    for (size_t k = 0; k < cnt; k++) {
+      if (k == 0 ||
+          (uintptr_t)ws[k].VirtualAddress != (uintptr_t)ws[uniq - 1].VirtualAddress)
+        ws[uniq++] = ws[k];
+    }
+    cnt = uniq;
+    if (!cnt) return;
+#ifdef QWENOX_PLE_PREFETCH_TEST
+    ++qwenox_ple_ws_calls;
+    qwenox_ple_pages_checked += cnt;
+#endif
+    if (!env.pfn_ws(proc, ws, (DWORD)(cnt * sizeof(Win32WsExInfo)))) {
+      lost = true;
+      cnt = 0;
+      return;
+    }
+    size_t cold_cnt = 0;
+    for (size_t k = 0; k < cnt; k++) {
+      if ((ws[k].Flags & 1u) != 0) continue;  // 热页跳过
+#ifdef QWENOX_PLE_PREFETCH_TEST
+      ++qwenox_ple_cold_pages;
+#endif
+      if (cold_cnt &&
+          (uintptr_t)cold[cold_cnt - 1].VirtualAddress + cold[cold_cnt - 1].NumberOfBytes ==
+              (uintptr_t)ws[k].VirtualAddress) {
+        cold[cold_cnt - 1].NumberOfBytes += kPage;  // 相邻冷页合并
+      } else {
+        cold[cold_cnt++] = {ws[k].VirtualAddress, kPage};
+      }
+    }
+    if (cold_cnt) {  // 全热则完全跳过 PrefetchVirtualMemory
+      BOOL ok = env.pfn(proc, cold_cnt, cold, 0);
+#ifdef QWENOX_PLE_PREFETCH_TEST
+      ++qwenox_ple_pf_calls;
+      if (ok) ++qwenox_ple_pf_ok;
+      qwenox_ple_pf_ranges += cold_cnt;
+#else
+      (void)ok;
+#endif
+    }
+    cnt = 0;
+  };
+
+  while (i < n && !lost) {
+    const uintptr_t row = (uintptr_t)addrs[i];
+    if (!row) { ++i; continue; }
+    const uintptr_t p0 = row & ~(kPage - 1);
+    const uintptr_t pe = (row + rb - 1) & ~(kPage - 1);
+    uintptr_t page = p0;
+    for (;;) {
+      if (cnt == kBatch) flush();
+      if (lost) break;
+      ws[cnt++] = {(void*)page, 0};
+      if (page == pe) break;
+      page += kPage;
+    }
+    ++i;
+  }
+  if (!lost) flush();
+  return !lost;
+}
 #define isatty _isatty
 #define mkdir(p, m) _mkdir(p)
 

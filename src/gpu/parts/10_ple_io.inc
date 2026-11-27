@@ -294,7 +294,6 @@ struct PleWin {
 
   void run(const uint64_t* addrs, uint8_t* staging, uint64_t table_va,
            size_t n) {
-    std::lock_guard<std::mutex> lk(run_mu);
     // 热行直连映射 memcpy，比 160B ReadFile+IOCP 快两个数量级（98304 行热态
     // 实测：IOCP 254-354K rows/s 且 4 线程即饱和——每条小读 ~4us 的内核 I/O
     // 路径是硬顶，加线程无用；mapped 软缺页 506K/s、工作集热后 57-84M/s，
@@ -306,24 +305,49 @@ struct PleWin {
       const char* e = getenv("QWENOX_PLE_MAP");
       return !(e && !strcmp(e, "0"));
     }();
+    // WP7-3：走 WSEX 的映射快路径完全线程安全（MapViewOfFile 读 +
+    // QueryWorkingSetEx + PrefetchVirtualMemory + 写调用方的互不重叠 staging
+    // 分片），不取 run_mu，让全部泵线程并行，消除硬缺页风暴下的 mutex 串行。
+    // 每批 256 行 <= os_prefetch_ple_u64 的 512 页 kBatch。WSEX 不可用、
+    // QWENOX_WIN_PLE_PREFETCH=0 / QWENOX_PLE_MAP_WSEX=0，或查询批失败时，
+    // os_prefetch_ple_u64 返回 false，剩余 n - mdone 行交回下面带锁的
+    // legacy/IOCP 兜底（行为不变）。QWENOX_PLE_MAP=0 直接跳过整个映射路径。
+    static const bool map_wsex = [] {
+      const char* e = getenv("QWENOX_PLE_MAP_WSEX");
+      return !(e && !strcmp(e, "0"));
+    }();
     size_t mdone = 0;
-    if (map_mode) {
-      constexpr size_t MB = 512;
-      int cold = 0;
+    if (map_mode && map_wsex) {
+      constexpr size_t MB = 256;
       while (mdone < n) {
         const size_t m = std::min(MB, n - mdone);
-        const auto t0 = std::chrono::steady_clock::now();
+        if (!os_prefetch_ple_u64(addrs + mdone, m, g_ple_rb)) break;
         for (size_t i = 0; i < m; i++) mapped_row(addrs, staging, mdone + i);
+        mdone += m;
+      }
+      if (mdone == n) return;
+    }
+    std::lock_guard<std::mutex> lk(run_mu);
+    // legacy/IOCP 兜底：mdone 为 WSEX 快路径已完成的行前缀，从它继续。
+    // 未走 WSEX（或整段都交回）时 mdone == 0，与原行为逐字节一致。
+    size_t mp = mdone;
+    if (map_mode) {
+      constexpr size_t LMB = 512;
+      int cold = 0;
+      while (mp < n) {
+        const size_t m = std::min(LMB, n - mp);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < m; i++) mapped_row(addrs, staging, mp + i);
         const double us = std::chrono::duration<double, std::micro>(
                               std::chrono::steady_clock::now() - t0).count() / m;
-        mdone += m;
+        mp += m;
         if (us > 100.0) {
           if (++cold >= 2) break;
         } else cold = 0;
       }
     }
-    if (mdone < n)
-      run_iocp(addrs + mdone, staging + mdone * g_ple_rb, table_va, n - mdone);
+    if (mp < n)
+      run_iocp(addrs + mp, staging + mp * g_ple_rb, table_va, n - mp);
   }
 
 private:
