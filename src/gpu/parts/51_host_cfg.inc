@@ -1746,7 +1746,7 @@ static void init(GpuModel& m, Cfg& cfg) {
   g_qcap = cfg.queue_bytes;
   const bool remote = os_path_is_remote(cfg.dir.c_str());
   g_readers = std::max(1, std::min(cfg.readers, 32));
-  g_writers = std::max(1, std::min(cfg.writers > 0 ? cfg.writers : remote ? 4 : 1, 32));
+  g_writers = std::max(1, std::min(cfg.writers > 0 ? cfg.writers : 4, 32));
   g_direct = cfg.direct;
   g_rs_bps0 = remote ? 0.15e9 : 2e9;
   g_hot_hits = std::max(0, cfg.hot_hits);
