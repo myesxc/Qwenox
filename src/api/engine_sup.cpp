@@ -598,6 +598,7 @@ bool start(const std::string& root, const svcconf::Conf& conf, std::string* err)
         "Q8_PREFILL_RATIO", "CKPT_MIN_GAP",
         "WIN_POWER_BOOST", "PLE_MAP_WSEX", "LT_COARSE", "LT_PREWARM",
         "SMS_TOPK1_FAST", "QDV1_SAMPLE_DTYPE", "KVSNAP_WRITERS",
+        "INDEX_PREFILL_ZG", "SMS_TOPKB_FAST", "INDEX_V9_F16",
     };
     for (const char* k : kExtKeys) ext_forward(k);
     if (ngram_off) {

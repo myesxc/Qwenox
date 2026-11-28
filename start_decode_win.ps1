@@ -104,12 +104,16 @@ $defaults = [ordered]@{
     LT_COARSE = '1'
     LT_PREWARM = '1'
     SMS_TOPK1_FAST = '1'
+    KVSNAP_WRITERS = '4'
+    INDEX_PREFILL_ZG = '1'
+    SMS_TOPKB_FAST = '1'
+    INDEX_V9_F16 = '1'
 }
 $engineEnvironment = [ordered]@{}
 foreach ($entry in $defaults.GetEnumerator()) {
     $value = Read-Setting $entry.Key $entry.Value
     switch ($entry.Key) {
-        { $_ -in 'DECODE_PF', 'SE_PAR', 'SE_PAR_V', 'PREFILL_RESUME', 'QDV1', 'QDV1_SAMPLE', 'VGRAPH', 'INDEX_POS_FAST', 'GDN_STEP_OLD', 'MOE_I4R_ARITH', 'GDN_PREP_FUSE', 'UNIFIED_GRAPH', 'GDN_STEP_GN', 'QSA_FUSE', 'HCF_MOE_POST', 'PLE_MAP', 'WIN_PLE_PREFETCH', 'WIN_PLE_WSEX', 'NGRAM_SNAP', 'NGRAM_VGRAPH', 'GDN_VERIFY_GN', 'INDEX_BATCH_FAST', 'VGRAPH_UNI', 'VGRAPH_PLE_ZC', 'MTP_GRAPH', 'WIN_POWER_BOOST', 'PLE_MAP_WSEX', 'LT_COARSE', 'LT_PREWARM', 'SMS_TOPK1_FAST' } {
+        { $_ -in 'DECODE_PF', 'SE_PAR', 'SE_PAR_V', 'PREFILL_RESUME', 'QDV1', 'QDV1_SAMPLE', 'VGRAPH', 'INDEX_POS_FAST', 'GDN_STEP_OLD', 'MOE_I4R_ARITH', 'GDN_PREP_FUSE', 'UNIFIED_GRAPH', 'GDN_STEP_GN', 'QSA_FUSE', 'HCF_MOE_POST', 'PLE_MAP', 'WIN_PLE_PREFETCH', 'WIN_PLE_WSEX', 'NGRAM_SNAP', 'NGRAM_VGRAPH', 'GDN_VERIFY_GN', 'INDEX_BATCH_FAST', 'VGRAPH_UNI', 'VGRAPH_PLE_ZC', 'MTP_GRAPH', 'WIN_POWER_BOOST', 'PLE_MAP_WSEX', 'LT_COARSE', 'LT_PREWARM', 'SMS_TOPK1_FAST', 'INDEX_PREFILL_ZG', 'SMS_TOPKB_FAST', 'INDEX_V9_F16' } {
             if ($value -notmatch '^[01]$') { throw ($entry.Key + ' 必须为 0 或 1。') }
         }
         'QDV1_DTYPE' {
@@ -125,6 +129,9 @@ foreach ($entry in $defaults.GetEnumerator()) {
             if ($value -notmatch '^[0-9]+$' -or [uint64]$value -gt [int]::MaxValue) {
                 throw ($entry.Key + ' 必须为 0 到 2147483647 的整数。')
             }
+        }
+        'KVSNAP_WRITERS' {
+            if ($value -notmatch '^[1-9][0-9]*$' -or [int64]$value -gt 16) { throw 'KVSNAP_WRITERS 必须为 1 到 16。' }
         }
         'DECODE_PF_BLOCKS' {
             if ($value -notmatch '^[1-9][0-9]*$' -or [int64]$value -gt 128) { throw 'DECODE_PF_BLOCKS 必须为 1 到 128。' }
