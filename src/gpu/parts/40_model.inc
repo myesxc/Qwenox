@@ -12921,12 +12921,12 @@ struct GpuModel {
                                      : conf_truncate(g, gd, th, d_arr);
   }
   // QWENOX_SAMPLED_GATE=t1[,t2]（上游 HALOGEN_SAMPLED_GATE 口径，默认
-  // 0.80,0.88 与 service.conf 一致）：第二个草稿需第一次抽中的概率 >= t1，第三个起
+  // 0.82,0.90 与 service.conf 一致）：第二个草稿需第一次抽中的概率 >= t1，第三个起
   // 各需前一次抽中 >= t2。显式 0 = 关（退回 spec_conf 的 top-1 阈值）。
   // 值 "cost" 只启用采样 cost 门；QWENOX_MTP_GATE_RULE=cost 两种模式都启用。
   static float sampled_gate(int k) {
     static const std::pair<float, float> v = [] {
-      float a = 0.80f, b = 0.88f;
+      float a = 0.82f, b = 0.90f;
       if (const char* e = getenv("QWENOX_SAMPLED_GATE")) {
         if (sscanf(e, "%f,%f", &a, &b) >= 1) {
           a = std::max(0.f, std::min(1.f, a));
