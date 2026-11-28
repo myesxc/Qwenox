@@ -1056,6 +1056,103 @@ __global__ void k_index_scores_comb_gs(const float* __restrict__ queries,
   }
 }
 
+// Batch-8 D3 (2026-11-28): k_index_scores_comb_gs_f16 — half-bandwidth twin
+// of k_index_scores_comb_gs for the decode/verify fused 4-head ReLU combine.
+// Reads the ALREADY-maintained IEEE FP16 twin keys16 ([blocks][128] uint16)
+// with v_dot2_f32_f16 pair dots (2 v2f16 -> f32 per head per 4-dim lane slice,
+// wave32) and FP32 accumulators, and writes the exact same single combined
+// FP32 score row, so the select stage stays 100% unchanged. The query heads
+// are converted to f16 once (RNE) before the b loop, so the loop body reads
+// only keys16: one coalesced 8-byte load per lane per block (K bandwidth
+// halved vs comb_gs). Same guard/write mask as comb_gs: *pos <
+// qsa_index_first() writes nothing; score scale 1/sqrt(128) identical.
+// Not bit-identical to comb_gs (f16 inputs); top-512 overlap vs the FP32
+// reference is asserted >= 99.5% in tools/index_v9_f16_test.cu.
+__global__ void __launch_bounds__(128)
+k_index_scores_comb_gs_f16(const float* __restrict__ queries,
+                           const uint16_t* __restrict__ keys16,
+                           float* __restrict__ scores,
+                           const int* __restrict__ pos,
+                           const int* __restrict__ ptab = nullptr) {
+  if (*pos < qsa_index_first()) return;
+  const int n = (*pos + 1) / 4;
+  const int lane = threadIdx.x % warpSize;
+  const int wid = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  const int nwarp = gridDim.x * (blockDim.x / warpSize);
+  if (warpSize == 32) {
+    // Preload all 4 query heads once: lane l covers d = 4*l .. 4*l + 3 as two
+    // v2f16 pairs, so the b loop never touches `queries` again.
+    isel_f16x2 qh0[4], qh1[4];
+#pragma unroll
+    for (int h = 0; h < 4; h++) {
+      const float* qq = queries + h * 128 + lane * 4;
+      const uint32_t lo =
+          (uint32_t)__half_as_ushort(__float2half_rn(qq[0])) |
+          ((uint32_t)__half_as_ushort(__float2half_rn(qq[1])) << 16);
+      const uint32_t hi =
+          (uint32_t)__half_as_ushort(__float2half_rn(qq[2])) |
+          ((uint32_t)__half_as_ushort(__float2half_rn(qq[3])) << 16);
+      qh0[h] = isel_u32_to_f16x2(lo);
+      qh1[h] = isel_u32_to_f16x2(hi);
+    }
+    for (int b = wid; b < n; b += nwarp) {
+      const uint2 kv = *reinterpret_cast<const uint2*>(
+          keys16 + (size_t)ik_blk(ptab, b) * 128 + lane * 4);
+      const isel_f16x2 k0 = isel_u32_to_f16x2(kv.x);
+      const isel_f16x2 k1 = isel_u32_to_f16x2(kv.y);
+      float a0 = __builtin_amdgcn_fdot2(
+          qh1[0], k1, __builtin_amdgcn_fdot2(qh0[0], k0, 0.f, false), false);
+      float a1 = __builtin_amdgcn_fdot2(
+          qh1[1], k1, __builtin_amdgcn_fdot2(qh0[1], k0, 0.f, false), false);
+      float a2 = __builtin_amdgcn_fdot2(
+          qh1[2], k1, __builtin_amdgcn_fdot2(qh0[2], k0, 0.f, false), false);
+      float a3 = __builtin_amdgcn_fdot2(
+          qh1[3], k1, __builtin_amdgcn_fdot2(qh0[3], k0, 0.f, false), false);
+      for (int s = 16; s; s >>= 1) {
+        a0 += __shfl_down_sync(~0ull, a0, s);
+        a1 += __shfl_down_sync(~0ull, a1, s);
+        a2 += __shfl_down_sync(~0ull, a2, s);
+        a3 += __shfl_down_sync(~0ull, a3, s);
+      }
+      if (lane == 0)
+        scores[b] = (fmaxf(0.f, a0) + fmaxf(0.f, a1) + fmaxf(0.f, a2) +
+                     fmaxf(0.f, a3)) *
+                    0.08838834764831845f;
+    }
+  } else {
+    // Wave64 fallback: lane l covers d = 2*l .. 2*l + 1 (one uint32 load per
+    // lane), 4 fdot2 calls per head, 32-step shuffle reduce.
+    isel_f16x2 qh0[4];
+#pragma unroll
+    for (int h = 0; h < 4; h++) {
+      const float* qq = queries + h * 128 + lane * 2;
+      const uint32_t lo =
+          (uint32_t)__half_as_ushort(__float2half_rn(qq[0])) |
+          ((uint32_t)__half_as_ushort(__float2half_rn(qq[1])) << 16);
+      qh0[h] = isel_u32_to_f16x2(lo);
+    }
+    for (int b = wid; b < n; b += nwarp) {
+      const uint32_t kv = *reinterpret_cast<const uint32_t*>(
+          keys16 + (size_t)ik_blk(ptab, b) * 128 + lane * 2);
+      const isel_f16x2 k0 = isel_u32_to_f16x2(kv);
+      float a0 = __builtin_amdgcn_fdot2(qh0[0], k0, 0.f, false);
+      float a1 = __builtin_amdgcn_fdot2(qh0[1], k0, 0.f, false);
+      float a2 = __builtin_amdgcn_fdot2(qh0[2], k0, 0.f, false);
+      float a3 = __builtin_amdgcn_fdot2(qh0[3], k0, 0.f, false);
+      for (int s = 32; s; s >>= 1) {
+        a0 += __shfl_down_sync(~0ull, a0, s);
+        a1 += __shfl_down_sync(~0ull, a1, s);
+        a2 += __shfl_down_sync(~0ull, a2, s);
+        a3 += __shfl_down_sync(~0ull, a3, s);
+      }
+      if (lane == 0)
+        scores[b] = (fmaxf(0.f, a0) + fmaxf(0.f, a1) + fmaxf(0.f, a2) +
+                     fmaxf(0.f, a3)) *
+                    0.08838834764831845f;
+    }
+  }
+}
+
 // Paged prefill: gather logical blocks [0, nb) of one layer's indexer keys
 // into a contiguous scratch so the score sgemm / tiled kernel keep their
 // exact shape (bit-identical to the unpaged layout). grid = nb, block = 128.
@@ -1183,6 +1280,18 @@ static inline bool index_batch_fast_on() {
                            getenv("QWENOX_INDEX_BATCH_FAST")[0] == '0');
   return on;
 }
+// Batch-8 D3: FP16 decode/verify indexer scorer (reads existing d_ikh/d_iqh
+// twins with v_dot2_f32_f16, halving 65K-1M decode indexer bandwidth).
+// QWENOX_INDEX_V9_F16=0 (or the older QWENOX_INDEX_F16=0) reverts to the
+// FP32 k_index_scores_v9 / k_index_scores_comb_gs.
+static inline bool index_v9_f16_on() {
+  static const bool on = getenv("QWENOX_INDEX_OLDSEL") == nullptr &&
+                         !(getenv("QWENOX_INDEX_F16") &&
+                           getenv("QWENOX_INDEX_F16")[0] == '0') &&
+                         !(getenv("QWENOX_INDEX_V9_F16") &&
+                           getenv("QWENOX_INDEX_V9_F16")[0] == '0');
+  return on;
+}
 static inline int index_v9_ctas_cap() {
   static const int cap = [] {
     const char* e = getenv("QWENOX_INDEX_V9_CTAS");
@@ -1196,11 +1305,15 @@ static inline int index_v9_ctas_cap() {
 static inline void index_scores_pos(const float* queries, const float* keys,
                                     float* scores, int index_blocks,
                                     const int* pos, const int* ptab,
-                                    hipStream_t str) {
+                                    hipStream_t str,
+                                    const uint16_t* keys16 = nullptr) {
   const int full_ctas = (index_blocks + 3) / 4;
   if (index_pos_fast_on()) {
     const int ctas = std::min(full_ctas, index_score_ctas_cap());
-    k_index_scores_comb_gs<<<ctas, 128, 0, str>>>(queries, keys, scores, pos, ptab);
+    if (keys16 != nullptr && index_v9_f16_on())
+      k_index_scores_comb_gs_f16<<<ctas, 128, 0, str>>>(queries, keys16, scores, pos, ptab);
+    else
+      k_index_scores_comb_gs<<<ctas, 128, 0, str>>>(queries, keys, scores, pos, ptab);
   } else {
     k_index_scores<<<full_ctas, 128, 0, str>>>(queries, keys, scores, index_blocks,
                                                pos, ptab);

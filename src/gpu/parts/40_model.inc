@@ -3496,7 +3496,8 @@ struct GpuModel {
                                            d_iraw + qi * 512, keys, d_pos,
                                            g_cfg.norm_eps, g_cfg.rope_theta,
                                            d_rdelta, kvpt(), keys16);
-      index_scores_pos(d_iq, keys, d_iscores, index_blocks, d_pos, kvpt(), g_str);
+      index_scores_pos(d_iq, keys, d_iscores, index_blocks, d_pos, kvpt(), g_str,
+                       keys16);
       index_select(d_iscores, index_blocks, d_iselected, 0, 1, d_pos);
     }
     snprintf(buf, sizeof buf, "layers.%d.self_attn.q_proj.weight", l);
@@ -7025,8 +7026,15 @@ struct GpuModel {
         const int max_tiles =
             vb ? ((index_blocks + 31) / 32) : ((nb + 31) / 32);
         const int ctas = std::min(std::max(1, max_tiles), index_v9_ctas_cap());
-        k_index_scores_v9<<<ctas, 256, 0, g_str>>>(
-            iq, keys, d_iscores, index_blocks, P, base, ptabc, vb);
+        // Batch-8 D3: when the f16 twins are live and enabled, score from
+        // iqh/keys16 with v_dot2_f32_f16 (half the key bandwidth, FP32 score
+        // rows, capture-safe launch identical to v9).
+        if (iqh && keys16 && index_v9_f16_on())
+          k_index_scores_v9_f16<<<ctas, 256, 0, g_str>>>(
+              iqh, keys16, d_iscores, index_blocks, P, base, ptabc, vb);
+        else
+          k_index_scores_v9<<<ctas, 256, 0, g_str>>>(
+              iq, keys, d_iscores, index_blocks, P, base, ptabc, vb);
         k_index_select_pos_comb<<<P, 256, 0, g_str>>>(
             d_iscores, index_blocks, iselb, base, ISEL_CAP, vb);
         KP_SUB_END();
@@ -10907,13 +10915,15 @@ struct GpuModel {
       k_index_q<<<dim3(1, 4), 128, 0, g_str>>>(d_iproj, d_minorm, d_iq, 1,
                                                g_cfg.norm_eps, g_cfg.rope_theta,
                                                d_mpos, 0, nullptr, d_rdelta);
+      uint16_t* mkeys16 =
+          d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) * ik_layer_blocks * 128
+                : nullptr;
       k_index_append<<<1, 128, 0, g_str>>>(d_iproj, d_minorm + 128, d_miraw,
                                            d_mik, d_mpos, g_cfg.norm_eps,
                                            g_cfg.rope_theta, d_rdelta, kvpt(),
-                                           d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) *
-                                                       ik_layer_blocks * 128
-                                                 : nullptr);
-      index_scores_pos(d_iq, d_mik, d_iscores, index_blocks, d_mpos, kvpt(), g_str);
+                                           mkeys16);
+      index_scores_pos(d_iq, d_mik, d_iscores, index_blocks, d_mpos, kvpt(), g_str,
+                       mkeys16);
       index_select(d_iscores, index_blocks, d_iselected, 0, 1, d_mpos);
     }
     snprintf(buf, sizeof buf, "%s.q_proj.weight", pfx);
@@ -11034,13 +11044,15 @@ struct GpuModel {
       k_index_q<<<dim3(1, 4), 128, 0, g_str>>>(d_iproj, d_minorm, d_iq, 1,
                                                g_cfg.norm_eps, g_cfg.rope_theta,
                                                mp, 0, nullptr, rd);
+      uint16_t* mkeys16 =
+          d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) * ik_layer_blocks * 128
+                : nullptr;
       k_index_append<<<1, 128, 0, g_str>>>(d_iproj, d_minorm + 128, ir,
                                            d_mik, mp, g_cfg.norm_eps,
                                            g_cfg.rope_theta, rd, pt,
-                                           d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) *
-                                                       ik_layer_blocks * 128
-                                                 : nullptr);
-      index_scores_pos(d_iq, d_mik, d_iscores, index_blocks, mp, pt, g_str);
+                                           mkeys16);
+      index_scores_pos(d_iq, d_mik, d_iscores, index_blocks, mp, pt, g_str,
+                       mkeys16);
       index_select(d_iscores, index_blocks, d_iselected, 0, 1, mp);
     }
     snprintf(buf, sizeof buf, "%s.q_norm.weight", pfx);

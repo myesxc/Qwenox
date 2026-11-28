@@ -1048,6 +1048,104 @@ k_index_scores_v9(const float* __restrict__ q,
 }
 
 // ---------------------------------------------------------------------------
+// Batch-8 D3 (2026-11-28): k_index_scores_v9_f16 — half-bandwidth twin of
+// k_index_scores_v9. It reads the ALREADY-maintained IEEE FP16 twins
+// (q16 = [P][4][128] uint16 from k_index_q, keys16 = pooled [blocks][128]
+// uint16 from k_index_pool / k_index_append) with the RDNA 3.5
+// v_dot2_f32_f16 pair-dot instruction (v2f16 -> f32) and FP32 accumulators,
+// so the key bandwidth is halved while the score row stays plain FP32
+// d_iscores - k_index_select_pos_comb and vg_uni are untouched (capture-safe,
+// identical grid/guards/write mask as v9). The FP16 inputs make this a
+// numerical approximation of the FP32 scorer (not bit-identical): it is a
+// deliberate overlap/throughput tradeoff gated by index_v9_f16_on(), with
+// top-512 overlap vs the FP32 reference asserted >= 99.5% in
+// tools/index_v9_f16_test.cu.
+typedef _Float16 isel_f16x2 __attribute__((ext_vector_type(2)));
+
+// Strict-aliasing-safe reinterpet of two adjacent uint16 (little-endian:
+// d = 2*s in the low half, d = 2*s + 1 in the high half) as a v2f16 pair for
+// __builtin_amdgcn_fdot2. memcpy survives optimization into a register copy
+// on gfx1151 (verified standalone); a union would be the fallback.
+__device__ __forceinline__ isel_f16x2 isel_u32_to_f16x2(uint32_t u) {
+  isel_f16x2 r;
+  memcpy(&r, &u, 4);
+  return r;
+}
+
+__global__ void __launch_bounds__(256)
+k_index_scores_v9_f16(const uint16_t* __restrict__ q16,
+                      const uint16_t* __restrict__ keys16,
+                      float* __restrict__ out, int score_stride,
+                      int P, int base,
+                      const int* __restrict__ ptab = nullptr,
+                      const int* __restrict__ d_vb = nullptr) {
+  if (P < 1 || P > 9) return;
+  const int base_eff = d_vb ? *d_vb : base;
+  const int nb = (base_eff + P) / 4;
+  if (nb <= g_index_budget_d) return;
+  const int ntiles = (nb + 31) / 32;
+  if ((int)blockIdx.x >= ntiles) return;  // idle capture CTAs exit immediately
+  // Half-size LDS vs the FP32 v9 (two f16 halves per uint32) -> higher
+  // occupancy on the decode/verify hot path.
+  __shared__ __align__(16) uint32_t qs[36][66];
+  __shared__ __align__(16) uint32_t ks[32][66];
+  const int tid = threadIdx.x;
+  // Query twins once: [P][4][128] = 16 uint4 per 128-wide row (8 halves each).
+  const uint4* qv = reinterpret_cast<const uint4*>(q16);
+  for (int j = tid; j < P * 4 * 16; j += 256) {
+    const int r = j >> 4, c = j & 15;  // row = query * 4 + head
+    const uint4 v = qv[j];
+    qs[r][c * 4 + 0] = v.x;
+    qs[r][c * 4 + 1] = v.y;
+    qs[r][c * 4 + 2] = v.z;
+    qs[r][c * 4 + 3] = v.w;
+  }
+  __syncthreads();
+  for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
+    // 32-key tile -> 32 * 128 halves via coalesced uint4, zero past nb.
+    for (int j = tid; j < 32 * 16; j += 256) {
+      const int k_idx = j >> 4, c = j & 15;
+      const int b = tile * 32 + k_idx;
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (b < nb) {
+        const int pb = ptab ? (ptab[b >> 6] << 6) | (b & 63) : b;  // ik_blk
+        v = *reinterpret_cast<const uint4*>(keys16 + (size_t)pb * 128 + c * 8);
+      }
+      ks[k_idx][c * 4 + 0] = v.x;
+      ks[k_idx][c * 4 + 1] = v.y;
+      ks[k_idx][c * 4 + 2] = v.z;
+      ks[k_idx][c * 4 + 3] = v.w;
+    }
+    __syncthreads();
+    const int lane = tid & 31, w = tid >> 5;
+    const int b = tile * 32 + lane;
+    // warp w handles query t (P == 9: warp 0 also runs t = 8). Each LDS word
+    // holds d = 2*step, 2*step + 1, so 64 fdot2 steps cover all 128 dims.
+    for (int t = w; t < P; t += 8) {
+      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll 8
+      for (int step = 0; step < 64; ++step) {
+        const isel_f16x2 kd = isel_u32_to_f16x2(ks[lane][step]);
+        const isel_f16x2 q0 = isel_u32_to_f16x2(qs[t * 4 + 0][step]);
+        const isel_f16x2 q1 = isel_u32_to_f16x2(qs[t * 4 + 1][step]);
+        const isel_f16x2 q2 = isel_u32_to_f16x2(qs[t * 4 + 2][step]);
+        const isel_f16x2 q3 = isel_u32_to_f16x2(qs[t * 4 + 3][step]);
+        a0 = __builtin_amdgcn_fdot2(q0, kd, a0, false);
+        a1 = __builtin_amdgcn_fdot2(q1, kd, a1, false);
+        a2 = __builtin_amdgcn_fdot2(q2, kd, a2, false);
+        a3 = __builtin_amdgcn_fdot2(q3, kd, a3, false);
+      }
+      if (b < nb && b < (base_eff + t + 1) / 4) {
+        const float s = fmaxf(0.f, a0) + fmaxf(0.f, a1) + fmaxf(0.f, a2) +
+                        fmaxf(0.f, a3);
+        out[(size_t)t * score_stride + b] = s * 0.08838834764831845f;
+      }
+    }
+    __syncthreads();  // before the next tile overwrites ks
+  }
+}
+
+// ---------------------------------------------------------------------------
 // k_index_select_pos_comb: single/multi-query combined-score selector for decode & verify
 // hot path. The block reads t = *pos (a device scalar) and routes to the exact
 // same algorithm the engine already runs for that n, so the output is
