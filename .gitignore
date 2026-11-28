@@ -2,7 +2,8 @@ build/
 src/api/static_gen.inc
 src/launcher_static_gen.inc
 logs/
-models/
+models/*
+!models/*.bin
 dev-docs/
 web/
 hipfire-master/
