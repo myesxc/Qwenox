@@ -9747,7 +9747,12 @@ struct GpuModel {
         const PleFlight& sibling = (&fl == &ple_fls[0]) ? ple_fls[1] : ple_fls[0];
         const bool sibling_live =
             sibling.valid || sibling.inline_io || !sibling.pool.empty();
-        if (ple_inline && !sibling_live && (size_t)P * 16 <= PleWin::DEPTH) {
+        // Batch-8 P5: for small batches (P <= 32, <= 512 rows), run lock-free
+        // WSEX prefetch + mapped memcpy inline (zero OS threads, zero ReadFile
+        // syscalls, zero run_mu contention even when sibling_live is true).
+        static const bool ple_map_inline =
+            !env_zero("QWENOX_PLE_MAP") && !env_zero("QWENOX_PLE_MAP_WSEX");
+        if (ple_inline && (size_t)P * 16 <= PleWin::DEPTH) {
           fl.addrs.resize((size_t)P * 16);
           for (int t = 0; t < P; t++)
             for (int h = 0; h < 16; h++) {
@@ -9757,25 +9762,36 @@ struct GpuModel {
               fl.addrs[(size_t)t * 16 + h] =
                   (uint64_t)(uintptr_t)(ple_table->data + row * g_ple_rb);
             }
-          PLE_PUMP.issue(fl.addrs.data(), fl.fp8, (uint64_t)(uintptr_t)ple_table->data,
-                         (size_t)P * 16);
-          fl.inline_io = true;
-          fl.workers.store(0);
-          fl.valid = true;
-          return;
+          if (ple_map_inline &&
+              os_prefetch_ple_u64(fl.addrs.data(), (size_t)P * 16, g_ple_rb)) {
+            for (size_t i = 0; i < (size_t)P * 16; i++)
+              memcpy(fl.fp8 + i * g_ple_rb,
+                     (const void*)(uintptr_t)fl.addrs[i], g_ple_rb);
+            fl.inline_io = false;
+            fl.workers.store(0);
+            fl.done = std::chrono::steady_clock::now();
+            fl.valid = true;
+            return;
+          }
+          if (!sibling_live) {
+            PLE_PUMP.issue(fl.addrs.data(), fl.fp8, (uint64_t)(uintptr_t)ple_table->data,
+                           (size_t)P * 16);
+            fl.inline_io = true;
+            fl.workers.store(0);
+            fl.valid = true;
+            return;
+          }
         }
 #endif
-        // IOCP/io_uring batch-pread gather: phase A is the same 16-thread row
-        // address computation; the pump threads then push all 16*P rows in
-        // token order through the deep rings straight into pinned staging
-        // (same multi-ring split as the inline gather; tiny P keeps one ring).
+        // Batch-8 P5: spawn only npump worker threads (token-aligned shards),
+        // eliminating 8-15 throwaway hash-only OS threads and the barrier spin.
         fl.addrs.resize((size_t)P * 16);
         const int npump = P >= 64 ? std::min(nt, ple_pump_count()) : 1;
-        fl.workers.store(npump);  // only the pump threads account for fl.done
-        for (int w = 0; w < nt; w++)
-          fl.pool.emplace_back([this, f, w, npump, nt] {
-            const int t0 = (int)((size_t)w * f->P / nt),
-                      t1 = (int)((size_t)(w + 1) * f->P / nt);
+        fl.workers.store(npump);
+        for (int w = 0; w < npump; w++)
+          fl.pool.emplace_back([this, f, w, npump] {
+            const int t0 = (int)((size_t)w * f->P / npump),
+                      t1 = (int)((size_t)(w + 1) * f->P / npump);
             for (int t = t0; t < t1; t++)
               for (int h = 0; h < 16; h++) {
                 int64_t mix = ple_cat(*f, t, 0) * ple_mult[0] ^
@@ -9786,12 +9802,7 @@ struct GpuModel {
                 f->addrs[(size_t)t * 16 + h] =
                     (uint64_t)(uintptr_t)(ple_table->data + row * g_ple_rb);
               }
-            f->barrier.fetch_add(1, std::memory_order_acq_rel);
-            if (w >= npump) return;
-            while (f->barrier.load(std::memory_order_acquire) < nt)
-              std::this_thread::yield();
-            const size_t nrow = (size_t)f->P * 16;
-            const size_t r0 = nrow * w / npump, r1 = nrow * (w + 1) / npump;
+            const size_t r0 = (size_t)t0 * 16, r1 = (size_t)t1 * 16;
             // Diagnostic: emulate a slow disk (QWENOX_PLE_DELAY_MS) to verify
             // that the two-chunk lookahead hides multi-second gather stalls.
             static const int ple_delay_ms = [] {
