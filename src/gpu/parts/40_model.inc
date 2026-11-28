@@ -1149,6 +1149,21 @@ struct GpuModel {
   int* p_tk1_ids = nullptr;    // [64] pinned host winner ids
   float* p_tk1_vals = nullptr; // [64] pinned host winner values
   bool mtp_tk1_done_ = false;  // the last mtp_step ran the fused top-k
+  // Batch-8 D2: capture-safe multi-row exact top-k fused into the unified
+  // verify graph (vg_uni) tail. The kernels read *d_tkb_k (fed from pinned
+  // p_vgtkb_k at the graph head, so a replay needs only one host scalar write)
+  // and write the sorted per-row winners straight into the pinned p_tkb_*
+  // buffers. QWENOX_SMS_TOPKB_FAST=0 reverts completely (buffers stay null).
+  static bool sms_topkb_fast_on() {
+    static const bool on = !env_zero("QWENOX_SMS_TOPKB_FAST");
+    return on;
+  }
+  int* d_tkb_k = nullptr;      // [1] device scalar top-k gate (0 = no-op)
+  float* d_tkb_cv = nullptr;   // [kSmsTkbMaxRows][64][64] stage-1 cand values
+  int* d_tkb_ci = nullptr;     // [kSmsTkbMaxRows][64][64] stage-1 cand ids
+  int* p_tkb_ids = nullptr;    // [kSmsTkbMaxRows][64] pinned host winner ids
+  float* p_tkb_vals = nullptr; // [kSmsTkbMaxRows][64] pinned host winner vals
+  int* p_vgtkb_k = nullptr;    // [1] pinned host -> d_tkb_k staging
   // Active sampled-draft sub-vocab helpers: w_dv_sam when loaded, else w_dv.
   int eff_n_dv_sam() const { return n_dv_sam > 0 ? n_dv_sam : n_dv; }
   const WView& eff_w_dv_sam() const { return n_dv_sam > 0 ? w_dv_sam : w_dv; }
@@ -1694,6 +1709,22 @@ struct GpuModel {
       CK(hipHostMalloc((void**)&p_tk1_ids, kSmsTk1MaxK * sizeof(int), zc_flags));
       CK(hipHostMalloc((void**)&p_tk1_vals, kSmsTk1MaxK * sizeof(float), zc_flags));
     }
+    if (sms_topkb_fast_on() && g_cfg.vocab <= kSmsTk1Blocks * kSmsTk1Slice) {
+      // Batch-8 D2 fused multi-row verify top-k scratch (vg_uni tail).
+      CK(hipMalloc(&d_tkb_k, sizeof(int)));
+      CK(hipMemset(d_tkb_k, 0, sizeof(int)));
+      CK(hipMalloc(&d_tkb_cv, (size_t)kSmsTkbMaxRows * kSmsTk1Blocks *
+                                  kSmsTk1MaxK * sizeof(float)));
+      CK(hipMalloc(&d_tkb_ci, (size_t)kSmsTkbMaxRows * kSmsTk1Blocks *
+                                  kSmsTk1MaxK * sizeof(int)));
+      const unsigned zc_flags = hipHostMallocCoherent | hipHostMallocMapped;
+      CK(hipHostMalloc((void**)&p_tkb_ids,
+                       (size_t)kSmsTkbMaxRows * kSmsTk1MaxK * 4, zc_flags));
+      CK(hipHostMalloc((void**)&p_tkb_vals,
+                       (size_t)kSmsTkbMaxRows * kSmsTk1MaxK * 4, zc_flags));
+      CK(hipHostMalloc((void**)&p_vgtkb_k, sizeof(int), hipHostMallocDefault));
+      *p_vgtkb_k = 0;
+    }
     DALLOC(&d_keys, 10240 * 4);
     DALLOC(&d_v, 2560 * 4);
     DALLOC(&d_kn, 10240 * 4);
@@ -2119,6 +2150,30 @@ struct GpuModel {
     if (p_tk1_vals) {
       (void)hipHostFree(p_tk1_vals);
       p_tk1_vals = nullptr;
+    }
+    if (d_tkb_k) {
+      (void)hipFree(d_tkb_k);
+      d_tkb_k = nullptr;
+    }
+    if (d_tkb_cv) {
+      (void)hipFree(d_tkb_cv);
+      d_tkb_cv = nullptr;
+    }
+    if (d_tkb_ci) {
+      (void)hipFree(d_tkb_ci);
+      d_tkb_ci = nullptr;
+    }
+    if (p_tkb_ids) {
+      (void)hipHostFree(p_tkb_ids);
+      p_tkb_ids = nullptr;
+    }
+    if (p_tkb_vals) {
+      (void)hipHostFree(p_tkb_vals);
+      p_tkb_vals = nullptr;
+    }
+    if (p_vgtkb_k) {
+      (void)hipHostFree(p_vgtkb_k);
+      p_vgtkb_k = nullptr;
     }
     for (int t = 0; t < 2; t++)  // WP5-3: single-step MTP draft graphs
       for (int m = 0; m < 3; m++)
@@ -14154,11 +14209,22 @@ struct GpuModel {
       static const bool svf = !env_zero("QWENOX_SVF");
       static const bool vg_sample = !env_zero("QWENOX_VGRAPH_SAMPLE");
       bool smg_v = false;
+      // Batch-8 D2: only fuse the exact multi-row top-k when a correction-free
+      // row (no shared lists, no draft-prefix penalties, no llama window) is
+      // being top-k'd straight off d_logits_b; anything else stays eager.
+      const bool can_tkb =
+          smg && sm_nb == 0 && sm_nh == 0 && !sampler.llama_penalties &&
+          sampler.presence == 0.0f && sampler.frequency == 0.0f &&
+          sampler.top_k >= 1 && sampler.top_k <= kSmsTk1MaxK;
       // Both branches leave d_logits_b ([g+1, vocab]) ready: the verify
       // graph's last segment already ran the batched lm_head, so never
       // repeat batch_logits_device(g+1)/batch_logits(g+1, ...) here.
-      if (svf && vg_sample && verify_graph_round_try(vt, q + 1, nullptr)) {
-        if (smg) {
+      if (svf && vg_sample &&
+          verify_graph_round_try(vt, q + 1, nullptr,
+                                 can_tkb ? sampler.top_k : 0,
+                                 sms_out_ids.data(), sms_out_vals.data(),
+                                 &smg_v)) {
+        if (smg && !smg_v) {
           const int pfx = sms_prefix_upload(sampler, drafts.data(), 0, g + 1);
           if (pfx >= 0)
             smg_v = sms_topk_rows(d_logits_b, g_cfg.vocab, g + 1, sampler.top_k,
@@ -14627,6 +14693,13 @@ struct GpuModel {
                         draft.begin() + di + cs);
           const int ngP = (int)tokens.size();
           bool vg_hit = false;
+          bool smg_v = false;
+          // Batch-8 D2: fuse the exact multi-row top-k only on correction-free
+          // rows (no shared lists, no draft-prefix penalties, no llama window).
+          const bool can_tkb =
+              smg && sm_nb == 0 && sm_nh == 0 && !sampler.llama_penalties &&
+              sampler.presence == 0.0f && sampler.frequency == 0.0f &&
+              sampler.top_k >= 1 && sampler.top_k <= kSmsTk1MaxK;
           auto t = std::chrono::steady_clock::now();
           if (use_snap) {
             spec_snap = true;
@@ -14634,14 +14707,16 @@ struct GpuModel {
             static const bool svf = !env_zero("QWENOX_SVF");
             static const bool vg_sample = !env_zero("QWENOX_VGRAPH_SAMPLE");
             vg_hit = ngram_vgraph_on() && svf && vg_sample &&
-                     verify_graph_round_try(tokens, base, nullptr);
+                     verify_graph_round_try(tokens, base, nullptr,
+                                            can_tkb ? sampler.top_k : 0,
+                                            sms_out_ids.data(),
+                                            sms_out_vals.data(), &smg_v);
             if (!vg_hit) prefill_batch(tokens, base, false, true);
             spec_snap = false;
           } else {
             verify_ng(tokens, base);
           }
-          bool smg_v = false;
-          if (smg) {
+          if (smg && !smg_v) {
             // Row a of this chunk is prepared with draft[0..di+a) in the
             // penalty history (the walk only reaches it via matching draws).
             const int pfx = sms_prefix_upload(sampler, draft.data(), di, ngP);
@@ -14990,11 +15065,21 @@ struct GpuModel {
           vsnap_row0_ = 0;
           static const bool svf = !env_zero("QWENOX_SVF");
           static const bool vg_sample = !env_zero("QWENOX_VGRAPH_SAMPLE");
+          // Batch-8 D2: fuse the exact multi-row top-k only on correction-free
+          // rows (no shared lists, no draft-prefix penalties, no llama window).
+          const bool can_tkb =
+              smg && sm_nb == 0 && sm_nh == 0 && !sampler.llama_penalties &&
+              sampler.presence == 0.0f && sampler.frequency == 0.0f &&
+              sampler.top_k >= 1 && sampler.top_k <= kSmsTk1MaxK;
           // Both branches leave d_logits_b ([g+1, vocab]) ready: the verify
           // graph's last segment already ran the batched lm_head, so never
           // repeat batch_logits_device(g+1)/batch_logits(g+1, ...) here.
-          if (svf && vg_sample && verify_graph_round_try(vt, q + 1, nullptr)) {
-            if (smg) {
+          if (svf && vg_sample &&
+              verify_graph_round_try(vt, q + 1, nullptr,
+                                     can_tkb ? sampler.top_k : 0,
+                                     sms_out_ids.data(), sms_out_vals.data(),
+                                     &smg_v)) {
+            if (smg && !smg_v) {
               const int pfx = sms_prefix_upload(sampler, drafts.data(), 0, g + 1);
               if (pfx >= 0)
                 smg_v = sms_topk_rows(d_logits_b, g_cfg.vocab, g + 1, sampler.top_k,
@@ -15487,6 +15572,9 @@ struct GpuModel {
         // lifetime as the pre-existing in-graph p_vgtok embed upload). The
         // graph tail then advances d_pos/d_ringpos from *d_vbase + P.
         CK(hipMemcpyAsync(d_vbase, p_vgbase, 4, hipMemcpyHostToDevice, g_str));
+        if (d_tkb_k && p_vgtkb_k)
+          CK(hipMemcpyAsync(d_tkb_k, p_vgtkb_k, 4, hipMemcpyHostToDevice,
+                            g_str));
         enq_embed_body(p_vgtok, P);
         enq_layer_b(0, P, false, true, base, d_vbase, false);
         if (ple_on) enq_ple_device_b(P, base, 0);
@@ -15504,6 +15592,17 @@ struct GpuModel {
                             hipMemcpyDeviceToDevice, g_str));
         batch_logits_device(P);
         k_vgraph_tail_pos<<<1, 1, 0, g_str>>>(d_vbase, P, d_pos, d_ringpos);
+        // Batch-8 D2 fused multi-row exact top-k tail: the fixed grids are
+        // baked into the unified graph and read *d_tkb_k (set by the head H2D
+        // node from pinned p_vgtkb_k), so replay never touches the host for
+        // anything but the scalar write. No-op when *d_tkb_k <= 0 or > 64.
+        if (d_tkb_k && p_tkb_ids && p_tkb_vals && P <= kSmsTkbMaxRows) {
+          k_sms_topk_b_s1<<<dim3(kSmsTk1Blocks, P), 256, 0, g_str>>>(
+              d_logits_b, g_cfg.vocab, g_cfg.vocab, d_tkb_k, d_tkb_cv,
+              d_tkb_ci);
+          k_sms_topk_b_s2<<<dim3(1, P), 256, 0, g_str>>>(
+              d_tkb_cv, d_tkb_ci, d_tkb_k, p_tkb_ids, p_tkb_vals);
+        }
         ok = end_seg();
         if (ok) {
           G.uni = true;
@@ -15707,7 +15806,9 @@ struct GpuModel {
   // base, PLE gather, token staging), segment replays interleaved with the
   // eager per-QSA-layer indexer, eager tail (position mirrors + blocking
   // argmax readback). Matches prefill_batch(final=false) + batch_argmax.
-  void vgraph_run(const std::vector<int>& tokens, int base, int* vout) {
+  void vgraph_run(const std::vector<int>& tokens, int base, int* vout,
+                  int topk_out = 0, int* topk_ids = nullptr,
+                  float* topk_vals = nullptr, bool* topk_done = nullptr) {
     const int P = (int)tokens.size();
     VGraph& G = vg_[P - 2];
     if (G.uni) {  // WP5-2: unified single-graph replay
@@ -15736,6 +15837,20 @@ struct GpuModel {
         }
       }
       memcpy(p_vgtok, tokens.data(), (size_t)P * 4);
+      // Batch-8 D2: the fused multi-row top-k rides *d_tkb_k, fed from the
+      // pinned p_vgtkb_k scalar written here (the graph head copies it in on
+      // replay). Greedy (k=1) replaces the eager argmax, sampled top-k the
+      // eager sms_topk_rows fallback; both are 0-ULP identical to those paths.
+      const bool tkb_avail =
+          d_tkb_k && p_vgtkb_k && p_tkb_ids && p_tkb_vals &&
+          P <= kSmsTkbMaxRows;
+      const bool tkb_greedy = tkb_avail && vout != nullptr && !g_argmax_old;
+      const bool tkb_sample =
+          tkb_avail && vout == nullptr && topk_out >= 1 &&
+          topk_out <= kSmsTk1MaxK && topk_ids != nullptr &&
+          topk_vals != nullptr;
+      if (p_vgtkb_k)
+        *p_vgtkb_k = tkb_greedy ? 1 : (tkb_sample ? topk_out : 0);
       CK(hipGraphLaunch(G.seg[0], g_str));
       // Graph replay runs no host code: restore the HC inject-partials state
       // the capture left after the final layer.
@@ -15745,7 +15860,20 @@ struct GpuModel {
       ropecs_base_ = -1;   // d_ropecs now belongs to the replay; expire cache
       pos = base + P;
       ple_ringpos = (base + P) % 9;  // d_pos/d_ringpos updated by the graph tail
-      if (vout) {
+      if (tkb_greedy) {
+        CK(hipStreamSynchronize(g_str));
+        for (int r = 0; r < P; r++)
+          vout[r] = p_tkb_ids[(size_t)r * kSmsTk1MaxK];
+      } else if (tkb_sample) {
+        CK(hipStreamSynchronize(g_str));
+        for (int r = 0; r < P; r++) {
+          memcpy(topk_ids + (size_t)r * topk_out,
+                 p_tkb_ids + (size_t)r * kSmsTk1MaxK, (size_t)topk_out * 4);
+          memcpy(topk_vals + (size_t)r * topk_out,
+                 p_tkb_vals + (size_t)r * kSmsTk1MaxK, (size_t)topk_out * 4);
+        }
+        if (topk_done) *topk_done = true;
+      } else if (vout) {
         argmax_rows(d_logits_b, g_cfg.vocab, P, d_amx_cand, d_argmax_arr, g_str);
         CK(hipMemcpy(vout, d_argmax_arr, (size_t)P * 4, hipMemcpyDeviceToHost));
       }
@@ -15859,7 +15987,11 @@ struct GpuModel {
   // runs the legacy eager sequence. The first qualifying round per P stays
   // eager (warms the P-shaped GEMM/LT descriptors), the second captures.
   bool verify_graph_round_try(const std::vector<int>& tokens, int base,
-                              int* vout) {
+                              int* vout, int topk_out = 0,
+                              int* topk_ids = nullptr,
+                              float* topk_vals = nullptr,
+                              bool* topk_done = nullptr) {
+    if (topk_done) *topk_done = false;
     const int P = (int)tokens.size();
     if (!vgraph_ok(P, base)) return false;
     VGraph& G = vg_[P - 2];
@@ -15888,7 +16020,7 @@ struct GpuModel {
         return false;
       }
     }
-    vgraph_run(tokens, base, vout);
+    vgraph_run(tokens, base, vout, topk_out, topk_ids, topk_vals, topk_done);
     return true;
   }
 

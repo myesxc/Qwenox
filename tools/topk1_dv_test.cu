@@ -244,6 +244,260 @@ static void test_pinned(int n, int k) {
   CK(hipFree(d_ci));
 }
 
+// Multi-row (Batch-8 D2) CPU reference: per-row top-k over n elements at
+// stride, packed row-major k per row, ordered (val desc, id asc) with IEEE
+// ties (-0.0f == +0.0f, smaller id wins) -- exactly sms_topk_rows' truncation.
+static void cpu_ref_rows(const std::vector<float>& x, int n, int stride,
+                         int rows, int k, std::vector<int>& ids,
+                         std::vector<float>& vals) {
+  std::vector<int> ord((size_t)n);
+  ids.assign((size_t)rows * k, 0);
+  vals.assign((size_t)rows * k, 0.0f);
+  for (int r = 0; r < rows; r++) {
+    const float* row = x.data() + (size_t)r * stride;
+    for (int i = 0; i < n; i++) ord[(size_t)i] = i;
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+      if (row[(size_t)a] != row[(size_t)b])
+        return row[(size_t)a] > row[(size_t)b];
+      return a < b;
+    });
+    for (int j = 0; j < k; j++) {
+      ids[(size_t)r * k + (size_t)j] = ord[(size_t)j];
+      vals[(size_t)r * k + (size_t)j] = row[(size_t)ord[(size_t)j]];
+    }
+  }
+}
+
+// Batch-8 D2: multi-row fused exact top-k (k_sms_topk_b_s1 + k_sms_topk_b_s2)
+// straight into pinned host buffers (stride kSmsTk1MaxK per row). Every row is
+// bit-compared (int id + float bits via memcmp) against the per-row CPU
+// std::sort reference.
+static bool run_multi(const std::vector<float>& x, int n, int stride, int rows,
+                      int k) {
+  float* d_x = nullptr;
+  int* d_k = nullptr;
+  float* d_cv = nullptr;
+  int* d_ci = nullptr;
+  int* p_ids = nullptr;
+  float* p_vals = nullptr;
+  CK(hipMalloc(&d_x, (size_t)rows * (size_t)stride * 4));
+  CK(hipMalloc(&d_k, 4));
+  CK(hipMalloc(&d_cv,
+               (size_t)kSmsTkbMaxRows * kSmsTk1Blocks * kSmsTk1MaxK * 4));
+  CK(hipMalloc(&d_ci,
+               (size_t)kSmsTkbMaxRows * kSmsTk1Blocks * kSmsTk1MaxK * 4));
+  CK(hipHostMalloc((void**)&p_ids, (size_t)kSmsTkbMaxRows * kSmsTk1MaxK * 4,
+                   hipHostMallocCoherent | hipHostMallocMapped));
+  CK(hipHostMalloc((void**)&p_vals, (size_t)kSmsTkbMaxRows * kSmsTk1MaxK * 4,
+                   hipHostMallocCoherent | hipHostMallocMapped));
+  CK(hipMemcpy(d_x, x.data(), (size_t)rows * (size_t)stride * 4,
+               hipMemcpyHostToDevice));
+  CK(hipMemcpy(d_k, &k, 4, hipMemcpyHostToDevice));
+  k_sms_topk_b_s1<<<dim3(kSmsTk1Blocks, rows), 256, 0, nullptr>>>(
+      d_x, n, stride, d_k, d_cv, d_ci);
+  k_sms_topk_b_s2<<<dim3(1, rows), 256, 0, nullptr>>>(d_cv, d_ci, d_k, p_ids,
+                                                       p_vals);
+  CK(hipStreamSynchronize(0));
+  std::vector<int> ref_ids;
+  std::vector<float> ref_vals;
+  cpu_ref_rows(x, n, stride, rows, k, ref_ids, ref_vals);
+  bool ok = true;
+  for (int r = 0; r < rows && ok; r++) {
+    const int* gids = p_ids + (size_t)r * kSmsTk1MaxK;
+    const float* gvals = p_vals + (size_t)r * kSmsTk1MaxK;
+    const int* rids = ref_ids.data() + (size_t)r * k;
+    const float* rvals = ref_vals.data() + (size_t)r * k;
+    if (memcmp(gids, rids, (size_t)k * 4) != 0 ||
+        memcmp(gvals, rvals, (size_t)k * 4) != 0) {
+      printf("    row %d rank 0: got (%d, %g, bits 0x%08x) want (%d, %g, "
+             "bits 0x%08x)\n",
+             r, gids[0], (double)gvals[0], fbits(gvals[0]), rids[0],
+             (double)rvals[0], fbits(rvals[0]));
+      ok = false;
+    }
+  }
+  CK(hipHostFree(p_ids));
+  CK(hipHostFree(p_vals));
+  CK(hipFree(d_x));
+  CK(hipFree(d_k));
+  CK(hipFree(d_cv));
+  CK(hipFree(d_ci));
+  return ok;
+}
+
+// Multi-row no-op guard: with *d_k = 0 (and > 64) both kernels must return on
+// line 1 without touching any row of the pinned output buffers.
+static void test_multi_noop(int rows, int n) {
+  std::vector<float> x((size_t)rows * (size_t)n);
+  for (int r = 0; r < rows; r++)
+    for (int i = 0; i < n; i++)
+      x[(size_t)r * n + (size_t)i] = (float)((i + r * 7) % 3);
+  float* d_x = nullptr;
+  int* d_k = nullptr;
+  float* d_cv = nullptr;
+  int* d_ci = nullptr;
+  int* p_ids = nullptr;
+  float* p_vals = nullptr;
+  CK(hipMalloc(&d_x, (size_t)rows * (size_t)n * 4));
+  CK(hipMalloc(&d_k, 4));
+  CK(hipMalloc(&d_cv,
+               (size_t)kSmsTkbMaxRows * kSmsTk1Blocks * kSmsTk1MaxK * 4));
+  CK(hipMalloc(&d_ci,
+               (size_t)kSmsTkbMaxRows * kSmsTk1Blocks * kSmsTk1MaxK * 4));
+  CK(hipHostMalloc((void**)&p_ids, (size_t)kSmsTkbMaxRows * kSmsTk1MaxK * 4,
+                   hipHostMallocCoherent | hipHostMallocMapped));
+  CK(hipHostMalloc((void**)&p_vals, (size_t)kSmsTkbMaxRows * kSmsTk1MaxK * 4,
+                   hipHostMallocCoherent | hipHostMallocMapped));
+  CK(hipMemcpy(d_x, x.data(), (size_t)rows * (size_t)n * 4,
+               hipMemcpyHostToDevice));
+  const int sent_i = 0x51a7c0de;
+  const float sent_f = -7.125f;
+  for (int k : {0, 65}) {
+    CK(hipMemcpy(d_k, &k, 4, hipMemcpyHostToDevice));
+    for (int r = 0; r < kSmsTkbMaxRows; r++)
+      for (int j = 0; j < kSmsTk1MaxK; j++) {
+        const int idx = r * kSmsTk1MaxK + j;
+        p_ids[idx] = sent_i + r;
+        p_vals[idx] = sent_f + (float)r;
+      }
+    k_sms_topk_b_s1<<<dim3(kSmsTk1Blocks, rows), 256, 0, nullptr>>>(
+        d_x, n, n, d_k, d_cv, d_ci);
+    k_sms_topk_b_s2<<<dim3(1, rows), 256, 0, nullptr>>>(d_cv, d_ci, d_k, p_ids,
+                                                        p_vals);
+    CK(hipStreamSynchronize(0));
+    bool good = true;
+    for (int r = 0; r < kSmsTkbMaxRows && good; r++)
+      for (int j = 0; j < kSmsTk1MaxK; j++) {
+        const int idx = r * kSmsTk1MaxK + j;
+        if (p_ids[idx] != sent_i + r ||
+            fbits(p_vals[idx]) != fbits(sent_f + (float)r)) {
+          good = false;
+          break;
+        }
+      }
+    char buf[80];
+    snprintf(buf, sizeof(buf),
+             "multi no-op *d_k=%d rows=%d leaves all outputs untouched", k,
+             rows);
+    if (good)
+      printf("  ok: %s\n", buf);
+    else
+      bad(buf);
+  }
+  CK(hipHostFree(p_ids));
+  CK(hipHostFree(p_vals));
+  CK(hipFree(d_x));
+  CK(hipFree(d_k));
+  CK(hipFree(d_cv));
+  CK(hipFree(d_ci));
+}
+
+// Batch-8 D2 latency microbenchmark: average GPU latency over `iters` runs for
+// the new fused k_sms_topk_b_s1/s2 vs the two-pass radix k_tk_* pipeline on
+// n = 248320 gaussian logit rows (real rows take the normal 10-bit radix +
+// bitonic path). hipEventElapsedTime brackets the full per-iteration pipeline
+// on the default stream, including the radix path's two hist memsets.
+static void bench_topk(int n, int rows, int k, int iters) {
+  const int tcap = 512;
+  std::vector<float> x((size_t)rows * (size_t)n);
+  std::mt19937 rng((unsigned)(0xD2B84AFEu ^ (unsigned)rows * 999983u));
+  std::normal_distribution<float> nd(0.0f, 3.0f);
+  for (auto& v : x) v = nd(rng);
+  float* d_x = nullptr;
+  int* d_kb = nullptr;
+  float* d_cv = nullptr;
+  int* d_ci = nullptr;
+  int* d_fout_ids = nullptr;
+  float* d_fout_vals = nullptr;
+  int* d_tkc = nullptr;
+  unsigned* d_tkh = nullptr;
+  int* d_tkn = nullptr;
+  int* d_tkii = nullptr;
+  float* d_tkv = nullptr;
+  CK(hipMalloc(&d_x, (size_t)rows * (size_t)n * 4));
+  CK(hipMalloc(&d_kb, 4));
+  CK(hipMalloc(&d_cv,
+               (size_t)kSmsTkbMaxRows * kSmsTk1Blocks * kSmsTk1MaxK * 4));
+  CK(hipMalloc(&d_ci,
+               (size_t)kSmsTkbMaxRows * kSmsTk1Blocks * kSmsTk1MaxK * 4));
+  CK(hipMalloc(&d_fout_ids, (size_t)kSmsTkbMaxRows * kSmsTk1MaxK * 4));
+  CK(hipMalloc(&d_fout_vals, (size_t)kSmsTkbMaxRows * kSmsTk1MaxK * 4));
+  CK(hipMalloc(&d_tkc, (size_t)rows * 8 * 4));
+  CK(hipMalloc(&d_tkh, (size_t)rows * 4096 * 4));
+  CK(hipMalloc(&d_tkn, (size_t)rows * 4));
+  CK(hipMalloc(&d_tkii, (size_t)rows * tcap * 4));
+  CK(hipMalloc(&d_tkv, (size_t)rows * tcap * 4));
+  CK(hipMemcpy(d_x, x.data(), (size_t)rows * (size_t)n * 4,
+               hipMemcpyHostToDevice));
+  CK(hipMemcpy(d_kb, &k, 4, hipMemcpyHostToDevice));
+
+  hipEvent_t e0 = nullptr, e1 = nullptr;
+  CK(hipEventCreate(&e0));
+  CK(hipEventCreate(&e1));
+  const dim3 bgrid(kSmsTk1Blocks, rows), ogrid(1, rows), hgrid(8, rows);
+  for (int i = 0; i < 10; i++) {  // warm up both pipelines
+    k_sms_topk_b_s1<<<bgrid, 256, 0, nullptr>>>(d_x, n, n, d_kb, d_cv, d_ci);
+    k_sms_topk_b_s2<<<ogrid, 256, 0, nullptr>>>(d_cv, d_ci, d_kb, d_fout_ids,
+                                                d_fout_vals);
+    k_tk_init<<<rows, 32, 0, nullptr>>>(d_tkc, k);
+    CK(hipMemsetAsync(d_tkh, 0, (size_t)rows * 4096 * 4, 0));
+    k_tk_hist<0><<<hgrid, 256, 0, nullptr>>>(d_x, n, n, d_tkc, d_tkh);
+    k_tk_scan<0><<<dim3(1, rows), 256, 0, nullptr>>>(d_tkh, d_tkc, d_tkn);
+    CK(hipMemsetAsync(d_tkh, 0, (size_t)rows * 4096 * 4, 0));
+    k_tk_hist<1><<<hgrid, 256, 0, nullptr>>>(d_x, n, n, d_tkc, d_tkh);
+    k_tk_scan<1><<<dim3(1, rows), 256, 0, nullptr>>>(d_tkh, d_tkc, d_tkn);
+    k_tk_collect<<<hgrid, 256, 0, nullptr>>>(d_x, n, n, d_tkc, d_tkii, d_tkv,
+                                             d_tkn, tcap);
+  }
+
+  double fused = 0.0, radix = 0.0;
+  float ms = 0.0f;
+  for (int i = 0; i < iters; i++) {
+    CK(hipEventRecord(e0, 0));
+    k_sms_topk_b_s1<<<bgrid, 256, 0, nullptr>>>(d_x, n, n, d_kb, d_cv, d_ci);
+    k_sms_topk_b_s2<<<ogrid, 256, 0, nullptr>>>(d_cv, d_ci, d_kb, d_fout_ids,
+                                                d_fout_vals);
+    CK(hipEventRecord(e1, 0));
+    CK(hipEventSynchronize(e1));
+    CK(hipEventElapsedTime(&ms, e0, e1));
+    fused += (double)ms * 1e3;
+  }
+  for (int i = 0; i < iters; i++) {
+    CK(hipEventRecord(e0, 0));
+    k_tk_init<<<rows, 32, 0, nullptr>>>(d_tkc, k);
+    CK(hipMemsetAsync(d_tkh, 0, (size_t)rows * 4096 * 4, 0));
+    k_tk_hist<0><<<hgrid, 256, 0, nullptr>>>(d_x, n, n, d_tkc, d_tkh);
+    k_tk_scan<0><<<dim3(1, rows), 256, 0, nullptr>>>(d_tkh, d_tkc, d_tkn);
+    CK(hipMemsetAsync(d_tkh, 0, (size_t)rows * 4096 * 4, 0));
+    k_tk_hist<1><<<hgrid, 256, 0, nullptr>>>(d_x, n, n, d_tkc, d_tkh);
+    k_tk_scan<1><<<dim3(1, rows), 256, 0, nullptr>>>(d_tkh, d_tkc, d_tkn);
+    k_tk_collect<<<hgrid, 256, 0, nullptr>>>(d_x, n, n, d_tkc, d_tkii, d_tkv,
+                                             d_tkn, tcap);
+    CK(hipEventRecord(e1, 0));
+    CK(hipEventSynchronize(e1));
+    CK(hipEventElapsedTime(&ms, e0, e1));
+    radix += (double)ms * 1e3;
+  }
+  printf("  k=%2d rows=%d:  fused=%7.1f us/call  radix2pass=%7.1f us/call  "
+         "speedup=%5.1fx\n",
+         k, rows, fused / (double)iters, radix / (double)iters,
+         fused > 0.0 ? radix / fused : 0.0);
+
+  CK(hipEventDestroy(e0));
+  CK(hipEventDestroy(e1));
+  CK(hipFree(d_x));
+  CK(hipFree(d_kb));
+  CK(hipFree(d_cv));
+  CK(hipFree(d_ci));
+  CK(hipFree(d_fout_ids));
+  CK(hipFree(d_fout_vals));
+  CK(hipFree(d_tkc));
+  CK(hipFree(d_tkh));
+  CK(hipFree(d_tkn));
+  CK(hipFree(d_tkii));
+  CK(hipFree(d_tkv));
+}
+
 int main() {
   const int n_full = 248320;  // production full-vocab (dv_ids == nullptr)
   const int n_sam = 72253;    // production sampled-draft subtable size
@@ -327,6 +581,64 @@ int main() {
 
   printf("!= pinned-host direct write\n");
   test_pinned(248320, 20);
+
+  printf("!= multi-row fused verify top-k (k_sms_topk_b_s1/s2), n=%d stride=%d\n",
+         n_full, n_full);
+  for (int rows : {2, 5, 9}) {
+    for (int k : {1, 20, 64}) {
+      std::vector<float> x((size_t)rows * n_full);
+      std::mt19937 rng((unsigned)(0xB8D2u + (unsigned)rows * 131u + (unsigned)k * 7u));
+      std::normal_distribution<float> mnd(0.0f, 3.0f);
+      for (int r = 0; r < rows; r++) {
+        float* row = x.data() + (size_t)r * n_full;
+        for (int i = 0; i < n_full; i++) row[i] = mnd(rng);
+        if (r == 0) {
+          for (int i = 0; i < 3000; i++) row[i] = 30.0f;     // massive tie block
+          row[n_full - 1] = 71.0f;                           // last wins rank 0
+        } else if (r == 1) {
+          for (int i = 0; i < 63; i++) row[63 - i] = 5000.0f;  // slot-0 cluster
+          for (int i = n_full - 600; i < n_full; i++) row[i] = -INFINITY;
+        } else if (r == rows - 1 && rows >= 5) {
+          for (int i = 0; i < 5000; i++) row[i] = -0.0f;     // IEEE tie mix
+          for (int i = 5000; i < 9000; i++) row[i] = 0.0f;
+        } else {
+          for (int i = 0; i < 1500; i++)
+            row[(size_t)(n_full - 1 - i)] = 44.0f;           // clustered block
+        }
+      }
+      const bool ok = run_multi(x, n_full, n_full, rows, k);
+      printf(ok ? "  ok: rows=%d k=%d\n" : "  FAIL: rows=%d k=%d\n", rows, k);
+      if (!ok) bad("multi-row fused verify");
+    }
+  }
+  printf("!= multi-row no-op guards\n");
+  for (int rows : {2, 5, 9}) test_multi_noop(rows, n_sam);
+
+  printf("!= 10-bit bin boundary (240-tie bitonic path vs 300-tie fallback)\n");
+  {
+    const int n = 65536;
+    const int rows = 2;
+    const int k = 20;
+    std::vector<float> x((size_t)rows * (size_t)n);
+    std::mt19937 rng(0x7B1A0D11u);
+    std::normal_distribution<float> mnd(0.0f, 1.0f);
+    for (int r = 0; r < rows; r++) {
+      float* row = x.data() + (size_t)r * n;
+      for (int i = 0; i < n; i++) row[i] = mnd(rng);
+      const int ties = r == 0 ? 240 : 300;  // 240 <= 256 normal, 300 > 256
+                                            // adversarial fallback
+      for (int i = 0; i < ties; i++) row[i] = r == 0 ? 5000.0f : 7000.0f;
+    }
+    const bool ok = run_multi(x, n, n, rows, k);
+    printf(ok ? "  ok: 240-tie normal + 300-tie fallback (n=%d, k=%d)\n"
+              : "  FAIL: 240-tie + 300-tie boundary (n=%d, k=%d)\n", n, k);
+    if (!ok) bad("10-bit bin boundary");
+  }
+
+  printf("!= microbenchmark n=%d (200 iterations, hipEventElapsedTime)\n",
+         n_full);
+  for (int rows : {5, 9})
+    for (int k : {1, 20, 64}) bench_topk(n_full, rows, k, 200);
 
   if (fails) {
     printf("FAIL (%d failures)\n", fails);

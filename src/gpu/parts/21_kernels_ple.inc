@@ -585,6 +585,8 @@ __global__ void k_dv_map(const int* __restrict__ ids, int* __restrict__ io) {
 static constexpr int kSmsTk1Blocks = 64;
 static constexpr int kSmsTk1MaxK = 64;
 static constexpr int kSmsTk1Slice = 4096;  // 64 * 4096 = 262144 >= any vocab
+static_assert(kSmsTk1Slice == 16 * 256,
+              "kSmsTk1Slice must be 16 register slots x 256 threads");
 
 // Total order (va desc, ia asc) with an empty sentinel (ia == INT_MAX). Empty
 // sentinels sort below every real element, so a partially filled block never
@@ -595,169 +597,452 @@ __device__ __forceinline__ bool tk1_better(float va, int ia, float vb, int ib) {
   return (va != vb) ? (va > vb) : (ia < ib);
 }
 
-// Stage 1: each of the 64 blocks reduces one contiguous <= 4096-element slice
-// to its k best (val, id) pairs via k serial in-LDS tournaments. Every input
-// element is read exactly once (coalesced). 32 KiB LDS -> 2 blocks/CU.
-__global__ void k_sms_topk1_s1(const float* __restrict__ x, int n,
-                               const int* __restrict__ d_k,
-                               float* __restrict__ cand_v,
-                               int* __restrict__ cand_i) {
-  const int k = *d_k;
-  if (k <= 0 || k > kSmsTk1MaxK) return;
-  __shared__ float sv[kSmsTk1Slice];
-  __shared__ int si[kSmsTk1Slice];
+// Canonical monotone u32 key matching the (value desc, id asc) order: the key
+// grows with the float value and -0.0f == +0.0f collapse to one key, so the
+// 10-bit radix bins group exactly the elements tk1_better would compare equal
+// and the id tie-break stays entirely inside tk1_better.
+__device__ __forceinline__ unsigned tk1_mono_key(float v) {
+  if (v == 0.0f) return 0x80000000u;
+  unsigned u = __float_as_uint(v);
+  return u ^ ((u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+}
+
+// Shared block-level exact top-k of up to 4096 register-held items (16 per
+// thread; unused slots rv[m] = -INFINITY, ri[m] = INT_MAX). 0-ULP vs the host
+// (value desc, id asc) truncation comparator. Costs only ~6.3 KiB LDS: k == 1
+// is a pure register/warp reduce, 2 <= k <= 64 goes through a 10-bit monotone
+// radix filter plus an exact 256-element in-LDS bitonic sort, and an
+// adversarial elimination tournament catches > 256 items in the boundary bin.
+__device__ __forceinline__ void tk1_block_topk(float rv[16], int ri[16], int k,
+                                               float* __restrict__ out_v,
+                                               int* __restrict__ out_i) {
+  __shared__ unsigned hist[1024];
+  __shared__ float sv[256];
+  __shared__ int si[256];
   __shared__ float wv[8];
-  __shared__ int wi[8], wpos[8];
-  const int chunk = (n + kSmsTk1Blocks - 1) / kSmsTk1Blocks;
-  const int lo = blockIdx.x * chunk;
-  const int cnt = min(chunk, max(0, n - lo));
-  for (int j = threadIdx.x; j < kSmsTk1Slice; j += 256) {
-    if (j < cnt) {
-      sv[j] = x[lo + j];
-      si[j] = lo + j;
-    } else {
-      sv[j] = -INFINITY;
-      si[j] = INT_MAX;
-    }
-  }
-  __syncthreads();
-  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-  for (int t = 0; t < k; t++) {
+  __shared__ int wi[8], wtid[8], wm[8];
+  __shared__ unsigned wsum[8], s_bstar, s_cnt_ge, s_cnt_gt, s_thresh, s_nc;
+  __shared__ int s_win_tid, s_win_m;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int w = tid >> 5;
+
+  // Fast path: k == 1 reduces straight from the registers and touches neither
+  // the histogram nor sv/si.
+  if (k == 1) {
     float bv = -INFINITY;
-    int bi = INT_MAX, bpos = -1;
-    for (int j = threadIdx.x; j < cnt; j += 256)
-      if (tk1_better(sv[j], si[j], bv, bi)) {
-        bv = sv[j];
-        bi = si[j];
-        bpos = j;
+    int bi = INT_MAX;
+#pragma unroll
+    for (int m = 0; m < 16; m++)
+      if (tk1_better(rv[m], ri[m], bv, bi)) {
+        bv = rv[m];
+        bi = ri[m];
       }
     for (int off = 16; off > 0; off >>= 1) {
       const float tv = __shfl_xor(bv, off, 32);
       const int ti = __shfl_xor(bi, off, 32);
-      const int tp = __shfl_xor(bpos, off, 32);
       if (tk1_better(tv, ti, bv, bi)) {
         bv = tv;
         bi = ti;
-        bpos = tp;
       }
     }
     if (lane == 0) {
       wv[w] = bv;
       wi[w] = bi;
-      wpos[w] = bpos;
     }
     __syncthreads();
-    // Cross-wave combine over wave 0's 8 lanes. All 32 lanes of wave 0 run the
-    // shuffles; lanes 8..31 hold the empty sentinel so they never win.
     bv = -INFINITY;
     bi = INT_MAX;
-    bpos = -1;
-    if (threadIdx.x < 8) {
-      bv = wv[threadIdx.x];
-      bi = wi[threadIdx.x];
-      bpos = wpos[threadIdx.x];
+    if (tid < 8) {
+      bv = wv[tid];
+      bi = wi[tid];
     }
     for (int off = 4; off > 0; off >>= 1) {
       const float tv = __shfl_xor(bv, off, 32);
       const int ti = __shfl_xor(bi, off, 32);
-      const int tp = __shfl_xor(bpos, off, 32);
       if (tk1_better(tv, ti, bv, bi)) {
         bv = tv;
         bi = ti;
-        bpos = tp;
       }
     }
-    if (threadIdx.x == 0) {
-      cand_v[blockIdx.x * kSmsTk1MaxK + t] = bv;
-      cand_i[blockIdx.x * kSmsTk1MaxK + t] = bi;
-      if (bpos >= 0) {
-        sv[bpos] = -INFINITY;  // retire the winner for the next tournament
-        si[bpos] = INT_MAX;
+    if (tid == 0) {
+      out_v[0] = bv;
+      out_i[0] = bi;
+    }
+    return;
+  }
+
+  // General path (2 <= k <= 64): top-10-bit monotone histogram.
+  for (int i = tid; i < 1024; i += 256) hist[i] = 0;
+  if (tid == 0) {
+    s_bstar = 0;
+    s_cnt_ge = 0;
+    s_cnt_gt = 0;
+    s_thresh = 0;
+    s_nc = 0;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int m = 0; m < 16; m++)
+    if (ri[m] != INT_MAX) atomicAdd(&hist[tk1_mono_key(rv[m]) >> 22], 1u);
+  __syncthreads();
+
+  // Inclusive prefix scan of the 1024-bin histogram across 256 threads (4 bins
+  // per thread, 8 warps).
+  const int b0 = tid * 4;
+  const unsigned h0 = hist[b0];
+  const unsigned h1 = hist[b0 + 1];
+  const unsigned h2 = hist[b0 + 2];
+  const unsigned h3 = hist[b0 + 3];
+  const unsigned lsum = h0 + h1 + h2 + h3;
+  unsigned x = lsum;
+  for (int off = 1; off < 32; off <<= 1) {
+    const unsigned y = __shfl_up(x, off, 32);
+    if ((tid & 31) >= off) x += y;
+  }
+  if (lane == 31) wsum[w] = x;
+  __syncthreads();
+  if (tid == 0)
+    for (int i = 1; i < 8; i++) wsum[i] += wsum[i - 1];
+  __syncthreads();
+  const unsigned total = wsum[7];
+  if (total == 0) {
+    if (tid < k) {
+      out_v[tid] = -INFINITY;
+      out_i[tid] = INT_MAX;
+    }
+    return;
+  }
+
+  unsigned run = x - lsum + (tid >= 32 ? wsum[(tid >> 5) - 1] : 0);
+  unsigned hv[4] = {h0, h1, h2, h3};
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const unsigned s_ge = total - run;
+    const unsigned s_gt = s_ge - hv[j];
+    if (total <= (unsigned)k) {
+      if (tid == 0) {
+        s_bstar = 0;
+        s_cnt_ge = total;
+        s_cnt_gt = 0;
+        s_thresh = 0;
+      }
+    } else if (s_ge >= (unsigned)k && s_gt < (unsigned)k) {
+      s_bstar = b0 + j;
+      s_cnt_ge = s_ge;
+      s_cnt_gt = s_gt;
+      s_thresh = (unsigned)(b0 + j) << 22;
+    }
+    run += hv[j];
+  }
+  __syncthreads();
+
+  // Pass 2 (bits 21..12): if > 256 items land in the top-10-bit boundary bin
+  // (common in Stage-2 where all 64*k candidates sit in the same exponent bin),
+  // refine the boundary bin with 10 more mantissa bits (~0.05% float width).
+  if (s_cnt_ge > 256u) {
+    const unsigned b1 = s_bstar;
+    const unsigned base_gt = s_cnt_gt;
+    const unsigned need2 = (unsigned)k - base_gt;
+    for (int i = tid; i < 1024; i += 256) hist[i] = 0;
+    __syncthreads();
+#pragma unroll
+    for (int m = 0; m < 16; m++) {
+      if (ri[m] != INT_MAX) {
+        const unsigned u = tk1_mono_key(rv[m]);
+        if ((u >> 22) == b1) atomicAdd(&hist[(u >> 12) & 1023u], 1u);
       }
     }
     __syncthreads();
+    const unsigned h2_0 = hist[b0];
+    const unsigned h2_1 = hist[b0 + 1];
+    const unsigned h2_2 = hist[b0 + 2];
+    const unsigned h2_3 = hist[b0 + 3];
+    const unsigned lsum2 = h2_0 + h2_1 + h2_2 + h2_3;
+    unsigned x2 = lsum2;
+    for (int off = 1; off < 32; off <<= 1) {
+      const unsigned y = __shfl_up(x2, off, 32);
+      if ((tid & 31) >= off) x2 += y;
+    }
+    if (lane == 31) wsum[w] = x2;
+    __syncthreads();
+    if (tid == 0)
+      for (int i = 1; i < 8; i++) wsum[i] += wsum[i - 1];
+    __syncthreads();
+    const unsigned total2 = wsum[7];
+    unsigned run2 = x2 - lsum2 + (tid >= 32 ? wsum[(tid >> 5) - 1] : 0);
+    unsigned hv2[4] = {h2_0, h2_1, h2_2, h2_3};
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const unsigned s_ge2 = total2 - run2;
+      const unsigned s_gt2 = s_ge2 - hv2[j];
+      if (s_ge2 >= need2 && s_gt2 < need2) {
+        s_thresh = (b1 << 22) | ((unsigned)(b0 + j) << 12);
+        s_cnt_ge = base_gt + s_ge2;
+      }
+      run2 += hv2[j];
+    }
+    __syncthreads();
   }
+
+  if (s_cnt_ge <= 256u) {
+    // Normal path: pull every item with key >= s_thresh into the LDS array
+    // (<= 256 items), then exact-sort with bitonic compare-swaps (best first).
+    const int sort_n = s_cnt_ge <= 64u ? 64 : (s_cnt_ge <= 128u ? 128 : 256);
+    if (tid < sort_n) {
+      sv[tid] = -INFINITY;
+      si[tid] = INT_MAX;
+    }
+    __syncthreads();
+    const unsigned thresh = s_thresh;
+#pragma unroll
+    for (int m = 0; m < 16; m++) {
+      if (ri[m] != INT_MAX && tk1_mono_key(rv[m]) >= thresh) {
+        const unsigned pos = atomicAdd(&s_nc, 1u);
+        if (pos < (unsigned)sort_n) {
+          sv[pos] = rv[m];
+          si[pos] = ri[m];
+        }
+      }
+    }
+    __syncthreads();
+    const int half_n = sort_n >> 1;
+    for (int size = 2; size <= sort_n; size <<= 1) {
+      for (int stride = size >> 1; stride > 0; stride >>= 1) {
+        if (tid < half_n) {
+          const int pos = 2 * tid - (tid & (stride - 1));
+          const int partner = pos + stride;
+          const bool asc = ((pos & size) == 0);
+          const bool ab = tk1_better(sv[pos], si[pos], sv[partner],
+                                     si[partner]);
+          if (asc ? !ab : ab) {
+            const float tv = sv[pos];
+            sv[pos] = sv[partner];
+            sv[partner] = tv;
+            const int ti = si[pos];
+            si[pos] = si[partner];
+            si[partner] = ti;
+          }
+        }
+        __syncthreads();
+      }
+    }
+    if (tid < k) {
+      out_v[tid] = sv[tid];
+      out_i[tid] = si[tid];
+    }
+    return;
+  }
+
+  // Adversarial fallback: > 256 live items share the boundary 10-bit bin (a
+  // huge exact-float tie). k serial elimination tournaments over registers.
+  unsigned alive = 0xFFFFu;
+#pragma unroll
+  for (int m = 0; m < 16; m++)
+    if (ri[m] == INT_MAX) alive &= ~(1u << m);
+  for (int t = 0; t < k; t++) {
+    float bv = -INFINITY;
+    int bi = INT_MAX, bm = -1;
+#pragma unroll
+    for (int m = 0; m < 16; m++) {
+      if ((alive >> m) & 1u)
+        if (tk1_better(rv[m], ri[m], bv, bi)) {
+          bv = rv[m];
+          bi = ri[m];
+          bm = m;
+        }
+    }
+    int btid = tid;
+    for (int off = 16; off > 0; off >>= 1) {
+      const float tv = __shfl_xor(bv, off, 32);
+      const int ti = __shfl_xor(bi, off, 32);
+      const int tt = __shfl_xor(btid, off, 32);
+      const int tm = __shfl_xor(bm, off, 32);
+      if (tk1_better(tv, ti, bv, bi)) {
+        bv = tv;
+        bi = ti;
+        btid = tt;
+        bm = tm;
+      }
+    }
+    if (lane == 0) {
+      wv[w] = bv;
+      wi[w] = bi;
+      wtid[w] = btid;
+      wm[w] = bm;
+    }
+    __syncthreads();
+    bv = -INFINITY;
+    bi = INT_MAX;
+    btid = 0;
+    bm = -1;
+    if (tid < 8) {
+      bv = wv[tid];
+      bi = wi[tid];
+      btid = wtid[tid];
+      bm = wm[tid];
+    }
+    for (int off = 4; off > 0; off >>= 1) {
+      const float tv = __shfl_xor(bv, off, 32);
+      const int ti = __shfl_xor(bi, off, 32);
+      const int tt = __shfl_xor(btid, off, 32);
+      const int tm = __shfl_xor(bm, off, 32);
+      if (tk1_better(tv, ti, bv, bi)) {
+        bv = tv;
+        bi = ti;
+        btid = tt;
+        bm = tm;
+      }
+    }
+    if (tid == 0) {
+      out_v[t] = bv;
+      out_i[t] = bi;
+      s_win_tid = btid;
+      s_win_m = bm;
+    }
+    __syncthreads();
+    if (tid == s_win_tid && s_win_m >= 0) alive &= ~(1u << s_win_m);
+    __syncthreads();
+  }
+}
+
+// Stage 1: each of the 64 blocks reduces one contiguous <= 4096-element slice
+// to its k best (val, id) pairs. Every input element is read once (coalesced)
+// into per-thread registers and reduced by tk1_block_topk: ~6.3 KiB LDS per
+// block (tens of blocks/CU) instead of the old 32 KiB + k serial LDS scans.
+__global__ __launch_bounds__(256) void k_sms_topk1_s1(
+    const float* __restrict__ x, int n, const int* __restrict__ d_k,
+    float* __restrict__ cand_v, int* __restrict__ cand_i) {
+  const int k = *d_k;
+  if (k <= 0 || k > kSmsTk1MaxK) return;
+  const int chunk = (n + kSmsTk1Blocks - 1) / kSmsTk1Blocks;
+  const int lo = blockIdx.x * chunk;
+  const int cnt = min(chunk, max(0, n - lo));
+  float rv[16];
+  int ri[16];
+#pragma unroll
+  for (int m = 0; m < 16; m++) {
+    const int j = m * 256 + threadIdx.x;
+    if (j < cnt) {
+      rv[m] = x[lo + j];
+      ri[m] = lo + j;
+    } else {
+      rv[m] = -INFINITY;
+      ri[m] = INT_MAX;
+    }
+  }
+  tk1_block_topk(rv, ri, k,
+                 cand_v + (size_t)blockIdx.x * kSmsTk1MaxK,
+                 cand_i + (size_t)blockIdx.x * kSmsTk1MaxK);
 }
 
 // Stage 2: reduce the 64 * k candidates (k per stage-1 block) to the final k,
 // mapping subtable ids to global ids on the fly, and write the sorted winners
 // straight into the pinned host out_ids/out_vals. Single fixed grid; a *d_k
-// gate < 0 exits on line 1 just like stage 1.
-__global__ void k_sms_topk1_s2(const float* __restrict__ cand_v,
-                               const int* __restrict__ cand_i,
-                               const int* __restrict__ d_k,
-                               const int* __restrict__ dv_ids,
-                               int* __restrict__ out_ids,
-                               float* __restrict__ out_vals) {
+// gate < 0 exits on line 1 just like stage 1. tk1_block_topk takes out_v then
+// out_i, so out_vals feeds out_v and out_ids feeds out_i.
+__global__ __launch_bounds__(256) void k_sms_topk1_s2(
+    const float* __restrict__ cand_v, const int* __restrict__ cand_i,
+    const int* __restrict__ d_k, const int* __restrict__ dv_ids,
+    int* __restrict__ out_ids, float* __restrict__ out_vals) {
   const int k = *d_k;
   if (k <= 0 || k > kSmsTk1MaxK) return;
-  __shared__ float sv[kSmsTk1Blocks * kSmsTk1MaxK];
-  __shared__ int si[kSmsTk1Blocks * kSmsTk1MaxK];
-  __shared__ float wv[8];
-  __shared__ int wi[8], wpos[8];
   const int cnt = kSmsTk1Blocks * k;
-  for (int idx = threadIdx.x; idx < cnt; idx += 256) {
-    const int b = idx / k, r = idx - b * k;
-    float v = cand_v[b * kSmsTk1MaxK + r];
-    int id = cand_i[b * kSmsTk1MaxK + r];
-    if (id != INT_MAX && dv_ids != nullptr) id = dv_ids[id];
-    sv[idx] = v;
-    si[idx] = id;
+  float rv[16];
+  int ri[16];
+#pragma unroll
+  for (int m = 0; m < 16; m++) {
+    const int idx = m * 256 + threadIdx.x;
+    if (idx < cnt) {
+      const int b = idx / k, r = idx - b * k;
+      float v = cand_v[b * kSmsTk1MaxK + r];
+      int id = cand_i[b * kSmsTk1MaxK + r];
+      if (id != INT_MAX && dv_ids != nullptr) id = dv_ids[id];
+      rv[m] = v;
+      ri[m] = id;
+    } else {
+      rv[m] = -INFINITY;
+      ri[m] = INT_MAX;
+    }
   }
-  __syncthreads();
-  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-  for (int t = 0; t < k; t++) {
-    float bv = -INFINITY;
-    int bi = INT_MAX, bpos = -1;
-    for (int j = threadIdx.x; j < cnt; j += 256)
-      if (tk1_better(sv[j], si[j], bv, bi)) {
-        bv = sv[j];
-        bi = si[j];
-        bpos = j;
-      }
-    for (int off = 16; off > 0; off >>= 1) {
-      const float tv = __shfl_xor(bv, off, 32);
-      const int ti = __shfl_xor(bi, off, 32);
-      const int tp = __shfl_xor(bpos, off, 32);
-      if (tk1_better(tv, ti, bv, bi)) {
-        bv = tv;
-        bi = ti;
-        bpos = tp;
-      }
-    }
-    if (lane == 0) {
-      wv[w] = bv;
-      wi[w] = bi;
-      wpos[w] = bpos;
-    }
-    __syncthreads();
-    bv = -INFINITY;
-    bi = INT_MAX;
-    bpos = -1;
-    if (threadIdx.x < 8) {
-      bv = wv[threadIdx.x];
-      bi = wi[threadIdx.x];
-      bpos = wpos[threadIdx.x];
-    }
-    for (int off = 4; off > 0; off >>= 1) {
-      const float tv = __shfl_xor(bv, off, 32);
-      const int ti = __shfl_xor(bi, off, 32);
-      const int tp = __shfl_xor(bpos, off, 32);
-      if (tk1_better(tv, ti, bv, bi)) {
-        bv = tv;
-        bi = ti;
-        bpos = tp;
-      }
-    }
-    if (threadIdx.x == 0) {
-      out_ids[t] = bi;
-      out_vals[t] = bv;
-      if (bpos >= 0) {
-        sv[bpos] = -INFINITY;
-        si[bpos] = INT_MAX;
-      }
-    }
-    __syncthreads();
-  }
+  tk1_block_topk(rv, ri, k, out_vals, out_ids);
 }
 // [sms-topk1-end]
+
+// [sms-topkb-begin] (Batch-8 D2: capture-safe multi-row exact top-k fused into
+// the unified verify graph (vg_uni) tail, for both sampled verify (P=2..9,
+// 1 <= k <= 64) and greedy verify (vout != nullptr, k=1), 0-ULP). Same
+// register + 10-bit monotone radix + LDS bitonic-sort algorithm as
+// k_sms_topk1_s1/s2 with the row carried in blockIdx.y and no dv remap: verify
+// always runs on the full vocab (d_logits_b rows, stride = g_cfg.vocab).
+// Output order matches sms_topk_rows / the host truncation sort exactly:
+// (value desc, id asc), including IEEE ties such as -0.0f == +0.0f (smaller
+// id wins) and genuine -INFINITY rows.
+static constexpr int kSmsTkbMaxRows = 9;  // matches the sampled verify P <= 9
+
+// Stage 1: per (row, block) reduce one contiguous <= 4096-element slice of row
+// `row` (stride floats apart) to its k best (val, id) pairs. Same fixed grid
+// as k_sms_topk1_s1 plus the row axis; ~6.3 KiB LDS per block.
+__global__ __launch_bounds__(256) void k_sms_topk_b_s1(
+    const float* __restrict__ x, int n, int stride,
+    const int* __restrict__ d_k, float* __restrict__ cand_v,
+    int* __restrict__ cand_i) {
+  const int k = *d_k;
+  if (k <= 0 || k > kSmsTk1MaxK) return;
+  const int row = blockIdx.y;
+  const float* xr = x + (size_t)row * stride;
+  float* cv = cand_v + ((size_t)row * kSmsTk1Blocks + blockIdx.x) *
+                           kSmsTk1MaxK;
+  int* ci = cand_i + ((size_t)row * kSmsTk1Blocks + blockIdx.x) * kSmsTk1MaxK;
+  const int chunk = (n + kSmsTk1Blocks - 1) / kSmsTk1Blocks;
+  const int lo = blockIdx.x * chunk;
+  const int cnt = min(chunk, max(0, n - lo));
+  float rv[16];
+  int ri[16];
+#pragma unroll
+  for (int m = 0; m < 16; m++) {
+    const int j = m * 256 + threadIdx.x;
+    if (j < cnt) {
+      rv[m] = xr[lo + j];
+      ri[m] = lo + j;
+    } else {
+      rv[m] = -INFINITY;
+      ri[m] = INT_MAX;
+    }
+  }
+  tk1_block_topk(rv, ri, k, cv, ci);
+}
+
+// Stage 2: per row, reduce the 64 * k candidates to the final k and write the
+// sorted winners straight into the pinned host out_ids/out_vals (row r at
+// offset r * kSmsTk1MaxK). Single fixed grid; a *d_k gate < 0 exits on line 1.
+// tk1_block_topk(..., ovals, oids): out_v = out_vals, out_i = out_ids.
+__global__ __launch_bounds__(256) void k_sms_topk_b_s2(
+    const float* __restrict__ cand_v, const int* __restrict__ cand_i,
+    const int* __restrict__ d_k, int* __restrict__ out_ids,
+    float* __restrict__ out_vals) {
+  const int k = *d_k;
+  if (k <= 0 || k > kSmsTk1MaxK) return;
+  const int row = blockIdx.y;
+  const float* cv = cand_v + (size_t)row * kSmsTk1Blocks * kSmsTk1MaxK;
+  const int* ci = cand_i + (size_t)row * kSmsTk1Blocks * kSmsTk1MaxK;
+  int* oids = out_ids + (size_t)row * kSmsTk1MaxK;
+  float* ovals = out_vals + (size_t)row * kSmsTk1MaxK;
+  const int cnt = kSmsTk1Blocks * k;
+  float rv[16];
+  int ri[16];
+#pragma unroll
+  for (int m = 0; m < 16; m++) {
+    const int idx = m * 256 + threadIdx.x;
+    if (idx < cnt) {
+      const int b = idx / k, r = idx - b * k;
+      rv[m] = cv[b * kSmsTk1MaxK + r];
+      ri[m] = ci[b * kSmsTk1MaxK + r];
+    } else {
+      rv[m] = -INFINITY;
+      ri[m] = INT_MAX;
+    }
+  }
+  tk1_block_topk(rv, ri, k, ovals, oids);
+}
+// [sms-topkb-end]
