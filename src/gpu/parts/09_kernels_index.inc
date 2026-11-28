@@ -555,7 +555,8 @@ template <bool BF16>
 __global__ void __launch_bounds__(256)
 k_index_scores_wmma16(const uint16_t* __restrict__ q,
                       const uint16_t* __restrict__ keys,
-                      uint16_t* __restrict__ out, int nb, int count, int first) {
+                      uint16_t* __restrict__ out, int nb, int count, int first,
+                      const int* __restrict__ ptab = nullptr) {
   constexpr int LSA = 128 + 8;        // LDS row stride (elems)
   constexpr int BREG = 8 * LSA + 8;   // keys 8-row region stride
   const int q0 = (int)blockIdx.y * 16, n0 = (int)blockIdx.x * 128;
@@ -576,8 +577,13 @@ k_index_scores_wmma16(const uint16_t* __restrict__ q,
   for (int j = 0; j < 8; j++) {
     const int idx = tid + j * 256, row = idx >> 4, c8 = (idx & 15) * 8;
     uint4 v = make_uint4(0, 0, 0, 0);
-    if (n0 + row < nb)
-      v = *(const uint4*)(keys + (size_t)(n0 + row) * 128 + c8);
+    if (n0 + row < nb) {
+      // ptab page map (ik_blk; inlined because 10_ple_io.inc is included
+      // after this file): logical block -> physical block.
+      const int src_b = ptab ? ((ptab[(n0 + row) >> 6] << 6) | ((n0 + row) & 63))
+                             : (n0 + row);
+      v = *(const uint4*)(keys + (size_t)src_b * 128 + c8);
+    }
     *(uint4*)&Bs[(row >> 3) * BREG + (row & 7) * LSA + c8] = v;
   }
   __syncthreads();

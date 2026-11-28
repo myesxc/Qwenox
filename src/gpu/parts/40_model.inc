@@ -6977,20 +6977,6 @@ struct GpuModel {
         KP_SUB_END();
         return;
       }
-      // Paged: the score sgemm / tiled kernel read keys [0, nb) contiguously;
-      // gather them into d_ikg first (same values, same sgemm shape -> the
-      // scores and selections stay bit-identical to the unpaged layout).
-      const float* skeys = keys;
-      const uint16_t* skeys16 = keys16;
-      if (kv_paged && ptabc && nb > 0 && std::max(g_index_first, base) < base + P) {
-        k_ik_gather<<<nb, 128, 0, g_str>>>(keys, ptabc, d_ikg, nb);
-        skeys = d_ikg;
-        if (keys16) {
-          k_ik_gather16<<<nb, 128, 0, g_str>>>(keys16, ptabc, d_ikgh, nb);
-          skeys16 = d_ikgh;
-        }
-      }
-      const float one = 1.f, zero = 0.f;
       // NOTE: nb (m/ldc) is the absolute pooled-block count, matching the
       // shape a from-scratch prefill of the same total length would use —
       // the sgemm shape stays numerically locked across request splits.
@@ -7001,6 +6987,41 @@ struct GpuModel {
       const int a0 = std::max(g_index_first, base);
       const int grid =
           g_index_first + (a0 - g_index_first + INDEX_BATCH - 1) / INDEX_BATCH * INDEX_BATCH;
+      // P3-A zero-gather: when every score sub-chunk [a0, base+P) runs the
+      // fused f16 wmma16 scorer (index_f16 && !verify && index_fused2 with
+      // count >= 16), skip k_ik_gather / k_ik_gather16 and let the scorer
+      // read the pooled keys straight through the ptab page map (bit-identical
+      // to the gathered d_ikgh copy). QWENOX_INDEX_PREFILL_ZG=0 disables.
+      bool all_wmma16 = false;
+      if (index_f16() && !verify && index_fused2 &&
+          getenv("QWENOX_INDEX_OLDSEL") == nullptr && !getenv("QWENOX_VGDUMP") &&
+          !env_zero("QWENOX_INDEX_PREFILL_ZG")) {
+        all_wmma16 = true;
+        for (int first = a0; first < base + P;) {
+          const int nxt = first < grid ? min(grid, base + P)
+                                       : min(first + INDEX_BATCH, base + P);
+          if (nxt - first < 16) {
+            all_wmma16 = false;
+            break;
+          }
+          first = nxt;
+        }
+      }
+      // Paged: the score sgemm / tiled kernel read keys [0, nb) contiguously;
+      // gather them into d_ikg first (same values, same sgemm shape -> the
+      // scores and selections stay bit-identical to the unpaged layout).
+      const float* skeys = keys;
+      const uint16_t* skeys16 = keys16;
+      if (kv_paged && ptabc && nb > 0 &&
+          std::max(g_index_first, base) < base + P && !all_wmma16) {
+        k_ik_gather<<<nb, 128, 0, g_str>>>(keys, ptabc, d_ikg, nb);
+        skeys = d_ikg;
+        if (keys16) {
+          k_ik_gather16<<<nb, 128, 0, g_str>>>(keys16, ptabc, d_ikgh, nb);
+          skeys16 = d_ikgh;
+        }
+      }
+      const float one = 1.f, zero = 0.f;
       if (getenv("QWENOX_VGDUMP")) {  // P3-B bisect: selection inputs
         char tag[12];
         // split keys hash: prefix blocks vs last two blocks (freshly pooled)
@@ -7050,7 +7071,8 @@ struct GpuModel {
             k_index_scores_wmma16<false>
                 <<<index_wmma16_grid(nb, count), 256, 0, g_str>>>(
                     iqh + (size_t)(first - base) * 512, skeys16, sc16, nb,
-                    count, first);
+                    count, first,
+                    (all_wmma16 && kv_paged && ptabc) ? ptabc : nullptr);
             if ((first + count) / 4 <= 8192)
               k_index_select_rs<true, __half><<<count, 256, 0, g_str>>>(
                   (const __half*)sc16, nb, selrow, first);
