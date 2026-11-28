@@ -623,7 +623,7 @@ struct GpuModel {
   int q8_prefill_min = q8_prefill_min_env();
   int q8_prefill_ratio = q8_prefill_ratio_env();
   size_t q8_expand_rows = 0;
-  uint16_t* d_ublk = nullptr;  // [ngroups][QSA_UCAP] 并集块号
+  uint32_t* d_ublk = nullptr;  // [ngroups][QSA_UCAP] 并集块号
   uint16_t* d_umask = nullptr; // [ngroups][QSA_UCAP] 4 query x 4 slot 掩码
   int* d_ucount = nullptr;     // [ngroups] 并集块数（含 pad，4 的倍数）
   size_t qsa_vt_blocks = 0;
@@ -1298,12 +1298,6 @@ struct GpuModel {
   }();
 
   explicit GpuModel(const Checkpoint& c, int mc) : ckpt(c), maxctx(mc) {
-    if ((qsa_union || q8_prefill_union) && maxctx > 262144) {  // uint16 block ids
-      fprintf(stderr, "qsa: disabling QWENOX_QSA_UNION above 256K because its "
-                      "block ids are uint16\n");
-      qsa_union = false;
-      q8_prefill_union = false;
-    }
     ensure_rope_tab(g_cfg.rope_theta, g_cfg.rotary_dim);
     CK(hipStreamSynchronize(nullptr));
     // Prefill workspace is sized by maxbatch, NOT maxctx: long prompts are
@@ -1614,7 +1608,7 @@ struct GpuModel {
     if (qsa_union || q8_prefill_union) {
         // 并集工作区按单 chunk 的组数分配（maxbatch_cap/4 组，每组 ≤ 2052 块）
         const size_t ng = (size_t)maxbatch_cap / 4 + 1;
-        DALLOC(&d_ublk, ng * QSA_UCAP * 2);
+        DALLOC(&d_ublk, ng * QSA_UCAP * 4);
         DALLOC(&d_umask, ng * QSA_UCAP * 2);
         DALLOC(&d_ucount, ng * 4);
     }

@@ -2632,10 +2632,10 @@ __global__ void __launch_bounds__(128)
 
 // 4 条升序 top-512 块号列表 -> 并集 + 每 query 有效性掩码（整块 0xF）。
 // 128 lanes：lane 负责块号子区间（row0 分位数划分，真实负载均衡）；两遍归并
-// （pass1 计数 + Hillis-Steele 前缀和，pass2 写出），pad 0xFFFF。
+// （pass1 计数 + Hillis-Steele 前缀和，pass2 写出），pad own-1（uint32 不溢出）。
 __global__ void __launch_bounds__(128)
     k_qsa_union_merge(const int* __restrict__ sel, int g0,
-                      uint16_t* __restrict__ ublk, uint16_t* __restrict__ umask,
+                      uint32_t* __restrict__ ublk, uint16_t* __restrict__ umask,
                       int* __restrict__ ucount, int cap, int sbase = 0,
                       int dvb_P = 0, const int* __restrict__ dvb = nullptr) {
   __shared__ int rows_s[4][512];
@@ -2711,7 +2711,7 @@ __global__ void __launch_bounds__(128)
   }
   const int total = scan_s[127];
   int o = scan_s[lane] - n;
-  uint16_t* ob = ublk + (size_t)g * cap;
+  uint32_t* ob = ublk + (size_t)g * cap;
   uint16_t* om = umask + (size_t)g * cap;
   // pass 2：写出（整块 -> 该 query 4 slot 全置）
   {
@@ -2732,7 +2732,7 @@ __global__ void __launch_bounds__(128)
           ++p[qi];
           head[qi] = p[qi] < pe[qi] ? rows_s[qi][p[qi]] : 0x7FFFFFFF;
         }
-      ob[o] = (uint16_t)bmin;
+      ob[o] = (uint32_t)bmin;
       om[o] = (uint16_t)mk;
       ++o;
     }
@@ -2743,14 +2743,14 @@ __global__ void __launch_bounds__(128)
     // 正常总被 token g+3 选中（row3 末位即 own）；万一缺失则补登，
     // mask=0：qi=3 不可见它（与逐 token 路径一致），qi<3 靠因果覆盖。
     if (rows_s[3][511] != own) {
-      ob[t] = (uint16_t)own;
+      ob[t] = (uint32_t)own;
       om[t] = 0;
       ++t;
     }
     // pad with a real block id != own (mask 0 -> invisible, never matches
     // the causal override): 0xFFFF collided with block 65535 at 256K ctx.
     while (t & 3) {
-      ob[t] = (uint16_t)(own - 1);
+      ob[t] = (uint32_t)(own - 1);
       om[t] = 0;
       ++t;
     }
@@ -2774,7 +2774,7 @@ __global__ void __launch_bounds__(256)
     k_qsa_wmma_u(const float* __restrict__ q, const KVT* __restrict__ kc,
                  const uint16_t* __restrict__ vct, float* __restrict__ out,
                  int dh, int hkv, int hq,
-                 const uint16_t* __restrict__ ublk,
+                 const uint32_t* __restrict__ ublk,
                  const uint16_t* __restrict__ umask,
                  const int* __restrict__ ucount, int cap, int g0, int kbase,
                  const int* __restrict__ ptab = nullptr, int dvb_P = 0,
@@ -2792,7 +2792,7 @@ __global__ void __launch_bounds__(256)
   __shared__ uint4 ptile[3][32];
   __shared__ float alpha_s[48];
   __shared__ float l_s[48];
-  const uint16_t* gblk = ublk + (size_t)g * cap;
+  const uint32_t* gblk = ublk + (size_t)g * cap;
   const uint16_t* gmsk = umask + (size_t)g * cap;
   const int nchunks = ucount[g] >> 2;
   const int own_blk = (g0_ >> 2) + g;
@@ -2831,31 +2831,30 @@ __global__ void __launch_bounds__(256)
   float m = -1e30f, l = 0.f;  // owner 状态（w<3）：行 16w+r
   const int own_qi = (16 * w + r) / 12;
 
-  auto load_desc = [&](const int c, uint32_t& b01, uint32_t& b23, uint32_t& m01,
-                       uint32_t& m23) {
-    const uint2 bb = *(const uint2*)(gblk + 4 * c);
-    const uint2 mm = *(const uint2*)(gmsk + 4 * c);
-    b01 = bb.x; b23 = bb.y; m01 = mm.x; m23 = mm.y;
+  auto load_desc = [&](const int c, uint4& bb, uint2& mm) {
+    bb = *(const uint4*)(gblk + 4 * c);
+    mm = *(const uint2*)(gmsk + 4 * c);
   };
-  auto blk_of = [&](const uint32_t b01, const uint32_t b23, const int j) -> int {
-    return (int)((j < 2 ? b01 : b23) >> (16 * (j & 1)) & 0xFFFFu);
+  auto blk_of = [&](const uint4 bb, const int j) -> int {
+    return (int)(j == 0 ? bb.x : j == 1 ? bb.y : j == 2 ? bb.z : bb.w);
   };
   // K：行主序 bf16 cache 按键 gather；lane r 持有 chunk 内第 r 个 key 的
   // [32w,+32) 维（硬件 A 布局实际取 lane 2r/17+2(r-8) -> key 交错
   // 0,2,4,...,14,1,3,...,15，掩码侧按同一 perm 映射）。
-  auto load_k = [&](const uint32_t b01, const uint32_t b23, qw_shortx16* kf) {
-    int src = 4 * blk_of(b01, b23, r >> 2) + (r & 3);
+  auto load_k = [&](const uint4 bb, qw_shortx16* kf) {
+    int src = 4 * blk_of(bb, r >> 2) + (r & 3);
     if constexpr (Paged) src = kv_row(ptab, src);
     const KVT* krow = kc + ((size_t)src * hkv + kvh) * dh + w * 32;
 #pragma unroll
     for (int t = 0; t < 2; ++t) kf[t] = qw_ld16(krow + 16 * t);
   };
 
-  uint32_t b01 = 0, b23 = 0, m01 = 0, m23 = 0;
+  uint4 bb = {};
+  uint2 mm = {};
   qw_shortx16 kf[2];
   if (nchunks > 0) {
-    load_desc(0, b01, b23, m01, m23);
-    load_k(b01, b23, kf);
+    load_desc(0, bb, mm);
+    load_k(bb, kf);
   }
 
 #pragma unroll 1
@@ -2876,7 +2875,7 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
       for (int j = 0; j < 4; ++j)
       {
-        int vbk = blk_of(b01, b23, j);
+        int vbk = blk_of(bb, j);
         if constexpr (Paged) vbk = ik_blk(ptab, vbk);
         vb[j] = vct + (((size_t)vbk * hkv + kvh) * dh) * 4;
       }
@@ -2898,11 +2897,12 @@ __global__ void __launch_bounds__(256)
       }
     }
     // 预取下一 chunk 的描述符与 K fragment
-    uint32_t nb01 = 0, nb23 = 0, nm01 = 0, nm23 = 0;
+    uint4 nbb = {};
+    uint2 nmm = {};
     qw_shortx16 kfn[2];
     if (c + 1 < nchunks) {
-      load_desc(c + 1, nb01, nb23, nm01, nm23);
-      load_k(nb01, nb23, kfn);
+      load_desc(c + 1, nbb, nmm);
+      load_k(nbb, kfn);
     } else {
       kfn[0] = kf[0];
       kfn[1] = kf[1];
@@ -2937,11 +2937,11 @@ __global__ void __launch_bounds__(256)
       for (int e = 0; e < 8; ++e) {
         scf[e] *= 0.0625f;  // 1/sqrt(256)
         const int j = e >> 1, cc = 2 * (e & 1) + hi;
-        const uint32_t mk = ((j < 2 ? m01 : m23) >> (16 * (j & 1))) & 0xFFFFu;
+        const uint32_t mk = ((j < 2 ? mm.x : mm.y) >> (16 * (j & 1))) & 0xFFFFu;
         bool kv = (mk >> (own_qi * 4 + cc)) & 1u;
         // 自身块因果覆盖：qi<3 的 dense 尾部 = 自身块 slot 0..qi（恒可见）；
         // qi=3 无尾部，自身块仅在真被选中（mask 0xF000）时可见
-        if (own_qi < 3 && blk_of(b01, b23, j) == own_blk && cc <= own_qi)
+        if (own_qi < 3 && blk_of(bb, j) == own_blk && cc <= own_qi)
           kv = true;
         if (!kv) scf[e] = -1e30f;
       }
@@ -3012,7 +3012,7 @@ __global__ void __launch_bounds__(256)
     }
     kf[0] = kfn[0];
     kf[1] = kfn[1];
-    b01 = nb01; b23 = nb23; m01 = nm01; m23 = nm23;
+    bb = nbb; mm = nmm;
   }
 
   if (w < 3 && hi == 0) l_s[16 * w + r] = l;

@@ -287,9 +287,9 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
       add(rows * 512 * 2);  // one layer's BF16 K
       add(rows * 512 * 2);  // one layer's transposed BF16 V
       const char* u = getenv("QWENOX_QSA_UNION");
-      if (g_index_budget == 512 && mc <= 262144 && !(u && !strcmp(u, "0"))) {
+      if (g_index_budget == 512 && !(u && !strcmp(u, "0"))) {
         const size_t ng = std::min(mc, BP) / 4 + 1;
-        add(ng * QSA_UCAP * 2);
+        add(ng * QSA_UCAP * 4);
         add(ng * QSA_UCAP * 2);
         add(ng * 4);
       }
@@ -302,7 +302,9 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
     // QWENOX_QSA_UNION: d_ublk + d_umask + d_ucount（按单 chunk 组数）
     if (btv && getenv("QWENOX_QSA_UNION")) {
       const size_t ng = (size_t)BP / 4 + 1;
-      add(ng * QSA_UCAP * 4 + ng * 4);
+      add(ng * QSA_UCAP * 4);
+      add(ng * QSA_UCAP * 2);
+      add(ng * 4);
     }
   }
   add(2 * mc * 4);                          // d_posarr + d_ringarr
